@@ -1,0 +1,469 @@
+import AppKit
+import PDFKit
+
+final class ReaderController: NSWindowController, NSToolbarDelegate, NSSearchFieldDelegate,
+                              NSMenuItemValidation {
+    unowned let file: PDFFile
+    let pdfView = ReaderView()
+    private let split = NSSplitViewController()
+    private let sidebar: Sidebar
+    private var tools: NSToolbarItemGroup?
+    private var highlighter: NSMenuToolbarItem?
+    private var sizePopup: NSPopUpButton?
+    private var sideItem: NSSplitViewItem!
+    private var search: NSSearchToolbarItem?
+    private var matches: [TextSpan] = []
+    private var match = 0
+    private var editing: (old: PDFAnnotation?, page: PDFPage, topLeft: NSPoint, editor: NoteEditor)?
+    var selected: (PDFAnnotation, PDFPage)? {
+        didSet { if let note = selected?.0, Note.isOurs(note) { showNoteSize(Note.size(of: note)) } }
+    }
+
+    private static let colors: [(String, NSColor)] = [
+        (L("黄色"), .systemYellow), (L("绿色"), .systemGreen), (L("蓝色"), .systemTeal),
+        (L("粉色"), .systemPink), (L("紫色"), .systemPurple), (L("红色"), .systemRed),
+    ]
+
+    init(file: PDFFile) {
+        self.file = file
+        sidebar = Sidebar(file: file, pdfView: pdfView)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1150, height: 860),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        super.init(window: window)
+        pdfView.reader = self
+        pdfView.keepAnnotationsSharp()
+        pdfView.pageOverlayViewProvider = pdfView
+        pdfView.document = file.pdf
+        pdfView.autoScales = true
+        pdfView.displayMode = .singlePageContinuous
+
+        let content = NSViewController()
+        content.view = pdfView
+        let side = NSSplitViewItem(sidebarWithViewController: sidebar)
+        side.minimumThickness = 190
+        side.maximumThickness = 340
+        side.allowsFullHeightLayout = true
+        split.addSplitViewItem(side)
+        sideItem = side
+        split.addSplitViewItem(NSSplitViewItem(viewController: content))
+        window.contentViewController = split
+        window.setContentSize(NSSize(width: 1150, height: 860))
+        window.minSize = NSSize(width: 760, height: 480)
+        window.center()
+        window.tabbingMode = .preferred
+
+        let toolbar = NSToolbar(identifier: "reader")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconOnly
+        window.toolbar = toolbar
+        window.toolbarStyle = .unified
+
+        NotificationCenter.default.addObserver(self, selector: #selector(updateSubtitle),
+                                               name: .PDFViewPageChanged, object: pdfView)
+        updateSubtitle()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func updateSubtitle() {
+        guard let page = pdfView.currentPage else { return }
+        window?.subtitle = String(format: L("第 %ld 页，共 %ld 页"), file.pdf.index(for: page) + 1, file.pdf.pageCount)
+    }
+
+    func documentReloaded() {
+        pdfView.document = file.pdf
+        selected = nil
+        pdfView.spans = []
+        pdfView.found = []
+        matches = []
+        sidebar.reload()
+    }
+
+    func annotationsChanged() {
+        selected = nil
+        pdfView.needsDisplay = true
+        pdfView.redrawOverlays()
+        sidebar.reload()
+    }
+
+    func pagesRotated() {
+        commitNote()
+        pdfView.layoutDocumentView()
+        annotationsChanged()
+    }
+
+    // MARK: - Rotation
+
+    private var allPages: [PDFPage] { (0..<file.pdf.pageCount).compactMap { file.pdf.page(at: $0) } }
+    private func rotate(_ pages: [PDFPage], by degrees: Int) {
+        commitNote()
+        file.rotate(pages, by: degrees)
+    }
+    @objc func rotateLeft(_ s: Any?) { rotate([pdfView.currentPage].compactMap { $0 }, by: -90) }
+    @objc func rotateRight(_ s: Any?) { rotate([pdfView.currentPage].compactMap { $0 }, by: 90) }
+    @objc func rotateAllLeft(_ s: Any?) { rotate(allPages, by: -90) }
+    @objc func rotateAllRight(_ s: Any?) { rotate(allPages, by: 90) }
+
+    // MARK: - Sidebar and page layout
+
+    private func showSidebar(_ mode: Sidebar.Mode) {
+        sidebar.mode = mode
+        sideItem.animator().isCollapsed = false
+    }
+    @objc func showThumbnails(_ s: Any?) { showSidebar(.thumbnails) }
+    @objc func showContents(_ s: Any?) { showSidebar(.contents) }
+    @objc func showMarks(_ s: Any?) { showSidebar(.marks) }
+    @objc func toggleSide(_ s: Any?) { sideItem.animator().isCollapsed.toggle() }
+
+    private func display(_ mode: PDFDisplayMode) {
+        commitNote()
+        let page = pdfView.currentPage
+        pdfView.displayMode = mode
+        pdfView.autoScales = true
+        if let page { pdfView.go(to: page) }
+    }
+    @objc func continuousScroll(_ s: Any?) { display(.singlePageContinuous) }
+    @objc func singlePage(_ s: Any?) { display(.singlePage) }
+    @objc func twoPages(_ s: Any?) { display(.twoUp) }
+
+    private func viewMenu() -> NSMenu {
+        let menu = NSMenu()
+        func add(_ title: String, _ image: String, _ action: Selector) {
+            let entry = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            entry.target = self
+            entry.image = symbol(image, title)
+            Self.showImage(entry)
+            menu.addItem(entry)
+        }
+        add(L("隐藏边栏"), "sidebar.left", #selector(toggleSide(_:)))
+        add(L("缩略图"), "square.grid.2x2", #selector(showThumbnails(_:)))
+        add(L("目录"), "list.bullet", #selector(showContents(_:)))
+        add(L("高亮与批注"), "highlighter", #selector(showMarks(_:)))
+        menu.addItem(.separator())
+        add(L("连续滚动"), "arrow.up.and.down.text.horizontal", #selector(continuousScroll(_:)))
+        add(L("单页"), "doc", #selector(singlePage(_:)))
+        add(L("双页"), "book.pages", #selector(twoPages(_:)))
+        return menu
+    }
+
+    // MARK: - Annotating
+
+    private func mark(_ type: PDFAnnotationSubtype, _ name: String) {
+        guard file.pdf.allowsCommenting, !pdfView.spans.isEmpty else { return }
+        let color = type == .highlight ? pdfView.color.withAlphaComponent(0.6) : NSColor.systemRed
+        file.add(Markup.annotations(for: pdfView.spans, in: file.pdf, type: type, color: color), name: name)
+        pdfView.spans = []
+    }
+    @objc func highlightSelection(_ sender: Any?) { mark(.highlight, L("高亮")) }
+    @objc func underlineSelection(_ sender: Any?) { mark(.underline, L("下划线")) }
+    @objc func strikeSelection(_ sender: Any?) { mark(.strikeOut, L("删除线")) }
+
+    func addNote(at point: NSPoint, on page: PDFPage) {
+        // The click lands on the first line of text.
+        beginNote(nil, on: page, topLeft: Note.shift(point, right: -4, down: -10, rotation: page.rotation))
+    }
+
+    func editNote(_ note: PDFAnnotation, on page: PDFPage) {
+        beginNote(note, on: page, topLeft: Note.topLeft(of: note.bounds, rotation: page.rotation))
+    }
+
+    private func beginNote(_ old: PDFAnnotation?, on page: PDFPage, topLeft: NSPoint) {
+        commitNote()
+        guard file.pdf.allowsCommenting, let host = pdfView.documentView else { return }
+        // The document view is already zoomed, so measure how large a page
+        // point is in its coordinates; scaleFactor would apply the zoom twice.
+        let scale = host.convert(pdfView.convert(NSRect(x: 0, y: 0, width: 100, height: 100), from: page), from: pdfView).width / 100
+        let anchor = host.convert(pdfView.convert(topLeft, from: page), from: pdfView)
+        let full = old.map(Note.text(of:)) ?? ""
+        let points = old.map { $0.type == "FreeText" ? Note.size(of: $0) : Note.size } ?? Note.size
+        let size = Note.fit(full.isEmpty ? L("输入批注") : full, points)
+        let frame = NSRect(x: anchor.x, y: host.isFlipped ? anchor.y : anchor.y - size.height * scale,
+                           width: size.width * scale, height: size.height * scale)
+        let editor = NoteEditor(frame: frame)
+        editor.pointSize = points
+        editor.scale = scale
+        showNoteSize(points)
+        editor.textColor = .black
+        editor.insertionPointColor = .black
+        editor.backgroundColor = old?.type == "FreeText" ? old!.color : Note.tint(pdfView.color)
+        editor.isRichText = false
+        editor.allowsUndo = true
+        editor.string = full
+        editor.finish = { [weak self] in self?.commitNote() }
+        old?.shouldDisplay = false
+        pdfView.needsDisplay = true
+        pdfView.redrawOverlays()
+        host.addSubview(editor)
+        editor.restyle()
+        window?.makeFirstResponder(editor)
+        editing = (old, page, topLeft, editor)
+    }
+
+    /// Turns what is being typed into the annotation. Safe to call at any time.
+    func commitNote() {
+        guard let e = editing else { return }
+        editing = nil
+        let text = e.editor.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        let color = e.editor.backgroundColor
+        e.editor.removeFromSuperview()
+        window?.makeFirstResponder(pdfView)
+        e.old?.shouldDisplay = true
+        pdfView.needsDisplay = true
+        pdfView.redrawOverlays()
+        if let old = e.old {
+            if old.type != "FreeText" { return file.setText(text, of: old) }
+            if text == Note.text(of: old) && e.editor.pointSize == Note.size(of: old) { return }
+            if text.isEmpty { return file.remove([(old, e.page)], name: L("删除批注")) }
+            file.replace(old, with: Note.annotation(text, topLeft: e.topLeft, color: color, size: e.editor.pointSize, rotation: e.page.rotation), on: e.page)
+        } else if !text.isEmpty {
+            file.add([(Note.annotation(text, topLeft: e.topLeft, color: color, size: e.editor.pointSize, rotation: e.page.rotation), e.page)], name: L("批注"))
+        }
+    }
+
+    @objc func deleteAnnotation(_ sender: Any?) {
+        if let selected { file.remove([selected], name: L("删除标注")) }
+    }
+
+    private static let groupTools: [Tool] = [.select, .note, .ink]
+
+    private func use(_ tool: Tool) {
+        commitNote()
+        pdfView.tool = tool
+        tools?.selectedIndex = Self.groupTools.firstIndex(of: tool) ?? -1
+        styleHighlighter()
+    }
+    @objc func useSelect(_ s: Any?) { use(.select) }
+    @objc func useHighlighter(_ s: Any?) { use(.highlight); highlightSelection(nil) }
+    @objc func useNote(_ s: Any?) { use(.note) }
+    @objc func useInk(_ s: Any?) { use(.ink) }
+    @objc private func toolChanged(_ group: NSToolbarItemGroup) {
+        use(Self.groupTools.indices.contains(group.selectedIndex) ? Self.groupTools[group.selectedIndex] : .select)
+    }
+    /// The button toggles, like the highlighter in Preview.
+    @objc private func toggleHighlighter(_ s: Any?) {
+        if !pdfView.spans.isEmpty { highlightSelection(nil) }
+        pdfView.tool == .highlight ? use(.select) : use(.highlight)
+    }
+    @objc private func pickColor(_ item: NSMenuItem) {
+        pdfView.color = Self.colors[item.tag].1
+        // With a note or shape tool active the colour is for that tool.
+        if pdfView.tool == .note || pdfView.tool == .ink { styleHighlighter() } else { useHighlighter(nil) }
+    }
+
+    /// A colored dot. Drawn, not a symbol, so menus cannot tint it monochrome.
+    private static func swatch(_ color: NSColor) -> NSImage {
+        let image = NSImage(size: NSSize(width: 14, height: 14), flipped: false) { rect in
+            let dot = NSBezierPath(ovalIn: rect.insetBy(dx: 1, dy: 1))
+            (color.usingColorSpace(.sRGB)?.blended(withFraction: 0.2, of: .white) ?? color).setFill()
+            dot.fill()
+            NSColor.black.withAlphaComponent(0.2).setStroke()
+            dot.stroke()
+            return true
+        }
+        image.isTemplate = false
+        return image
+    }
+
+    /// macOS 27 hides menu images unless an item asks to keep its own.
+    private static func showImage(_ item: NSMenuItem) {
+        if #available(macOS 27.0, *) { item.preferredImageVisibility = .visible }
+    }
+
+    private func styleHighlighter() {
+        guard let highlighter else { return }
+        let active = pdfView.tool == .highlight
+        highlighter.image = symbol("highlighter", L("荧光笔"))
+            .withSymbolConfiguration(.init(paletteColors: [active ? .black : pdfView.color]))
+        highlighter.style = active ? .prominent : .plain
+        highlighter.backgroundTintColor = active ? pdfView.color : nil
+    }
+
+    // MARK: - Note size
+
+    private func showNoteSize(_ size: CGFloat) {
+        sizePopup?.selectItem(at: Note.sizes.firstIndex(of: size) ?? -1)
+    }
+
+    @objc private func pickSize(_ popup: NSPopUpButton) {
+        guard Note.sizes.indices.contains(popup.indexOfSelectedItem) else { return }
+        let size = Note.sizes[popup.indexOfSelectedItem]
+        Note.size = size
+        if let editor = editing?.editor {
+            editor.pointSize = size
+            editor.restyle()
+            window?.makeFirstResponder(editor)
+        } else if let (note, page) = selected, Note.isOurs(note) {
+            file.replace(note, with: Note.annotation(Note.text(of: note), topLeft: Note.topLeft(of: note.bounds, rotation: page.rotation),
+                                                     color: note.color, size: size, rotation: page.rotation), on: page)
+        }
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(deleteAnnotation(_:)): return selected != nil
+        case #selector(highlightSelection(_:)), #selector(underlineSelection(_:)), #selector(strikeSelection(_:)):
+            return !pdfView.spans.isEmpty
+        case #selector(pickColor(_:)):
+            item.state = pdfView.color == Self.colors[item.tag].1 ? .on : .off
+        case #selector(toggleSide(_:)): item.title = sideItem.isCollapsed ? L("显示边栏") : L("隐藏边栏")
+        case #selector(showThumbnails(_:)): item.state = !sideItem.isCollapsed && sidebar.mode == .thumbnails ? .on : .off
+        case #selector(showContents(_:)): item.state = !sideItem.isCollapsed && sidebar.mode == .contents ? .on : .off
+        case #selector(showMarks(_:)): item.state = !sideItem.isCollapsed && sidebar.mode == .marks ? .on : .off
+        case #selector(continuousScroll(_:)): item.state = pdfView.displayMode == .singlePageContinuous ? .on : .off
+        case #selector(singlePage(_:)): item.state = pdfView.displayMode == .singlePage ? .on : .off
+        case #selector(twoPages(_:)): item.state = pdfView.displayMode == .twoUp ? .on : .off
+        default: break
+        }
+        return true
+    }
+
+    // MARK: - View and search
+
+    @objc func zoomIn(_ s: Any?) { pdfView.zoomIn(s) }
+    @objc func zoomOut(_ s: Any?) { pdfView.zoomOut(s) }
+    @objc func actualSize(_ s: Any?) { pdfView.scaleFactor = 1 }
+    @objc func zoomToFit(_ s: Any?) { pdfView.autoScales = true }
+    @objc func focusSearch(_ s: Any?) { search?.beginSearchInteraction() }
+
+    func controlTextDidChange(_ notification: Notification) {
+        guard let field = notification.object as? NSSearchField, let geometry = file.geometry else { return }
+        let found = field.stringValue.isEmpty ? [] : geometry.findString(field.stringValue, withOptions: .caseInsensitive)
+        matches = found.compactMap { selection in
+            selection.pages.first.flatMap { TextSpan(selection, on: $0, index: geometry.index(for: $0)) }
+        }
+        pdfView.found = matches
+        match = -1
+        show(1)
+    }
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        guard selector == #selector(NSResponder.insertNewline(_:)) else { return false }
+        show(NSApp.currentEvent?.modifierFlags.contains(.shift) == true ? -1 : 1)
+        return true
+    }
+    private func show(_ step: Int) {
+        guard !matches.isEmpty else { return }
+        match = (match + step + matches.count) % matches.count
+        let span = matches[match]
+        if let page = file.pdf.page(at: span.page) { pdfView.go(to: span.rects[0].insetBy(dx: 0, dy: -80), on: page) }
+        pdfView.spans = [span]
+    }
+    @objc func findNext(_ s: Any?) { show(1) }
+    @objc func findPrevious(_ s: Any?) { show(-1) }
+
+    // MARK: - Toolbar
+
+    private enum ID {
+        static let view = NSToolbarItem.Identifier("view")
+        static let rotate = NSToolbarItem.Identifier("rotate")
+        static let zoom = NSToolbarItem.Identifier("zoom")
+        static let tools = NSToolbarItem.Identifier("tools")
+        static let highlighter = NSToolbarItem.Identifier("highlighter")
+        static let size = NSToolbarItem.Identifier("noteSize")
+        static let search = NSToolbarItem.Identifier("search")
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [ID.view, .sidebarTrackingSeparator, ID.zoom, ID.rotate, .flexibleSpace, ID.tools, ID.highlighter, .space, ID.size, .space, ID.search]
+    }
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
+
+    private func symbol(_ name: String, _ label: String) -> NSImage {
+        NSImage(systemSymbolName: name, accessibilityDescription: label)!
+    }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
+                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        switch id {
+        case ID.view:
+            let item = NSMenuToolbarItem(itemIdentifier: id)
+            item.label = L("显示")
+            item.toolTip = L("显示")
+            item.image = symbol("sidebar.left", L("显示"))
+            item.showsIndicator = true
+            item.menu = viewMenu()
+            return item
+        case ID.rotate:
+            let item = NSToolbarItem(itemIdentifier: id)
+            item.label = L("向左旋转")
+            item.toolTip = L("向左旋转")
+            item.image = symbol("rotate.left", L("向左旋转"))
+            item.isBordered = true
+            item.target = self
+            item.action = #selector(rotateLeft(_:))
+            return item
+        case ID.zoom:
+            let group = NSToolbarItemGroup(itemIdentifier: id,
+                images: [symbol("minus.magnifyingglass", L("缩小")), symbol("plus.magnifyingglass", L("放大"))],
+                selectionMode: .momentary, labels: [L("缩小"), L("放大")], target: self, action: #selector(zoomGroup(_:)))
+            group.label = L("缩放")
+            return group
+        case ID.tools:
+            let names = [L("选取"), L("批注"), L("形状")]
+            let images = ["cursorarrow", "note.text", "square.on.circle"]
+            let group = NSToolbarItemGroup(itemIdentifier: id,
+                images: zip(images, names).map { symbol($0, $1) },
+                selectionMode: .selectOne, labels: names, target: self, action: #selector(toolChanged(_:)))
+            zip(group.subitems, names).forEach { $0.toolTip = $1 }
+            group.label = L("工具")
+            group.selectedIndex = 0
+            tools = group
+            return group
+        case ID.highlighter:
+            let item = NSMenuToolbarItem(itemIdentifier: id)
+            item.label = L("荧光笔")
+            item.toolTip = L("荧光笔")
+            item.target = self
+            item.action = #selector(toggleHighlighter(_:))
+            item.showsIndicator = true
+            let menu = NSMenu()
+            for (i, (name, color)) in Self.colors.enumerated() {
+                let entry = NSMenuItem(title: name, action: #selector(pickColor(_:)), keyEquivalent: "")
+                entry.target = self
+                entry.tag = i
+                entry.image = Self.swatch(color)
+                Self.showImage(entry)
+                menu.addItem(entry)
+            }
+            menu.addItem(.separator())
+            for (title, image, action) in [(L("下划线"), "underline", #selector(underlineSelection(_:))),
+                                           (L("删除线"), "strikethrough", #selector(strikeSelection(_:)))] {
+                let entry = NSMenuItem(title: title, action: action, keyEquivalent: "")
+                entry.target = self
+                entry.image = symbol(image, title)
+                Self.showImage(entry)
+                menu.addItem(entry)
+            }
+            item.menu = menu
+            highlighter = item
+            styleHighlighter()
+            return item
+        case ID.size:
+            let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+            popup.addItems(withTitles: Note.sizes.map { "\(Int($0)) pt" })
+            popup.isBordered = false
+            popup.target = self
+            popup.action = #selector(pickSize(_:))
+            sizePopup = popup
+            showNoteSize(Note.size)
+            let item = NSToolbarItem(itemIdentifier: id)
+            item.view = popup
+            item.label = L("批注字号")
+            item.toolTip = L("批注字号")
+            return item
+        case ID.search:
+            let item = NSSearchToolbarItem(itemIdentifier: id)
+            item.searchField.delegate = self
+            item.searchField.placeholderString = L("搜索")
+            item.preferredWidthForSearchField = 180
+            search = item
+            return item
+        default:
+            return nil
+        }
+    }
+    @objc private func zoomGroup(_ group: NSToolbarItemGroup) {
+        group.selectedIndex == 0 ? pdfView.zoomOut(nil) : pdfView.zoomIn(nil)
+    }
+}

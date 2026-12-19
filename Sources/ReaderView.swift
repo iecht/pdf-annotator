@@ -1,0 +1,165 @@
+import AppKit
+import PDFKit
+
+enum Tool: Int { case select, highlight, note, ink }
+
+final class ReaderView: PDFView, PDFPageOverlayViewProvider {
+    var tool = Tool.select
+    var color = NSColor.systemYellow
+    weak var reader: ReaderController?
+    var spans: [TextSpan] = [] { didSet { redrawOverlays() } }
+    var found: [TextSpan] = [] { didSet { redrawOverlays() } }
+    private let overlays = NSHashTable<SpanOverlay>.weakObjects()
+    /// The shape being drawn; the overlay shows it until the mouse is released.
+    private(set) var stroke: (page: PDFPage, points: [NSPoint])? { didSet { redrawOverlays() } }
+
+    func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> NSView? {
+        let overlay = SpanOverlay()
+        overlay.reader = self
+        overlay.page = page
+        overlays.add(overlay)
+        return overlay
+    }
+    func redrawOverlays() { overlays.allObjects.forEach { $0.needsDisplay = true } }
+
+    private func locate(_ event: NSEvent, nearest: Bool = false) -> (PDFPage, NSPoint)? {
+        let p = convert(event.locationInWindow, from: nil)
+        guard let page = page(for: p, nearest: nearest) else { return nil }
+        return (page, convert(p, to: page))
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        reader?.commitNote()
+        guard let (page, point) = locate(event) else { spans = []; return }
+        let hit = page.annotation(at: point)
+        if hit?.type == "Link" || hit?.type == "Widget" { return super.mouseDown(with: event) }
+        reader?.selected = hit.map { ($0, page) }
+        // Notes can be moved or edited with the selection and note tools.
+        if let hit, tool == .select || tool == .note, hit.type == "FreeText" || hit.type == "Text" {
+            return dragNote(hit, on: page, from: point)
+        }
+        switch tool {
+        case .ink: stroke = (page, [point])
+        case .note: reader?.addNote(at: point, on: page)
+        case .select, .highlight: selectText(with: event, from: point, on: page)
+        }
+    }
+
+    /// Follows the drag and selects character by character.
+    private func selectText(with down: NSEvent, from start: NSPoint, on page: PDFPage) {
+        spans = []
+        guard let document, let geometry = reader?.file.geometry else { return }
+        let first = document.index(for: page)
+        if down.clickCount > 1, let copy = geometry.page(at: first),
+           let unit = down.clickCount == 2 ? copy.selectionForWord(at: start) : copy.selectionForLine(at: start) {
+            spans = [TextSpan(unit, on: copy, index: first)].compactMap { $0 }
+        }
+        while let event = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+            if event.type == .leftMouseUp { break }
+            autoscroll(with: event)
+            guard let (other, end) = locate(event, nearest: true) else { continue }
+            let last = document.index(for: other)
+            let top = min(first, last), bottom = max(first, last)
+            spans = (top...bottom).compactMap { i in
+                guard let copy = geometry.page(at: i) else { return nil }
+                let map = CharMap.of(copy)
+                // Carets of the two ends; pages in between are taken whole.
+                var carets: [Int] = []
+                if i == first { carets.append(map.caret(at: start)) }
+                if i == last { carets.append(map.caret(at: end)) }
+                if carets.count == 1 { carets.append(i == top ? map.length : 0) }
+                if carets.isEmpty { carets = [0, map.length] }
+                let from = carets.min()!, to = carets.max()!
+                guard to > from, let selection = copy.selection(for: NSRange(location: from, length: to - from)) else { return nil }
+                return TextSpan(selection, on: copy, index: i)
+            }
+        }
+        if tool == .highlight { reader?.highlightSelection(nil) }
+    }
+
+    private func dragNote(_ note: PDFAnnotation, on page: PDFPage, from start: NSPoint) {
+        var bounds = note.bounds
+        var moved = false
+        while let event = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+            if event.type == .leftMouseUp { break }
+            let p = convert(convert(event.locationInWindow, from: nil), to: page)
+            if !moved && hypot(p.x - start.x, p.y - start.y) < 3 { continue }
+            moved = true
+            note.bounds = bounds.offsetBy(dx: p.x - start.x, dy: p.y - start.y)
+            needsDisplay = true
+            redrawOverlays()
+        }
+        if moved {
+            swap(&bounds, &note.bounds) // restore, then apply as one undoable step
+            reader?.file.move(note, on: page, to: bounds)
+        } else {
+            reader?.editNote(note, on: page)
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard tool == .ink, let page = stroke?.page else { return super.mouseDragged(with: event) }
+        stroke?.points.append(convert(convert(event.locationInWindow, from: nil), to: page))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard tool == .ink, let s = stroke else { return super.mouseUp(with: event) }
+        stroke = nil
+        guard s.points.count > 1 else { return }
+        reader?.file.add([(shapeAnnotation(Shape.recognize(s.points)), s.page)], name: L("形状"))
+    }
+
+    override func copy(_ sender: Any?) {
+        guard !spans.isEmpty, document?.allowsCopying == true else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(spans.map(\.string).joined(separator: "\n"), forType: .string)
+    }
+
+    override func selectAll(_ sender: Any?) {
+        guard let document, let page = currentPage else { return }
+        let index = document.index(for: page)
+        guard let copy = reader?.file.geometry?.page(at: index),
+              let all = copy.selection(for: copy.bounds(for: .cropBox)) else { return }
+        spans = [TextSpan(all, on: copy, index: index)].compactMap { $0 }
+    }
+
+    var strokeColor: NSColor { color == .systemYellow ? .systemRed : color }
+
+    private func shapeAnnotation(_ shape: Shape) -> PDFAnnotation {
+        switch shape {
+        case .rectangle(let r): return outline(r, .square)
+        case .ellipse(let r): return outline(r, .circle)
+        case .line(let a, let b): return inkAnnotation([a, b])
+        case .triangle(let a, let b, let c): return inkAnnotation([a, b, c, a])
+        case .freehand(let points): return inkAnnotation(points)
+        }
+    }
+
+    private func outline(_ rect: NSRect, _ type: PDFAnnotationSubtype) -> PDFAnnotation {
+        let annotation = PDFAnnotation(bounds: rect.insetBy(dx: -1, dy: -1), forType: type, withProperties: nil)
+        let border = PDFBorder()
+        border.lineWidth = 2
+        annotation.border = border
+        annotation.color = strokeColor
+        return annotation
+    }
+
+    private func inkAnnotation(_ points: [NSPoint]) -> PDFAnnotation {
+        let width: CGFloat = 2
+        let xs = points.map(\.x), ys = points.map(\.y)
+        let bounds = NSRect(x: xs.min()!, y: ys.min()!, width: xs.max()! - xs.min()!, height: ys.max()! - ys.min()!)
+            .insetBy(dx: -width, dy: -width)
+        let annotation = PDFAnnotation(bounds: bounds, forType: .ink, withProperties: nil)
+        let path = NSBezierPath()
+        path.move(to: NSPoint(x: points[0].x - bounds.minX, y: points[0].y - bounds.minY))
+        for p in points.dropFirst() { path.line(to: NSPoint(x: p.x - bounds.minX, y: p.y - bounds.minY)) }
+        path.lineWidth = width
+        let border = PDFBorder()
+        border.lineWidth = width
+        annotation.border = border
+        annotation.color = strokeColor
+        annotation.add(path)
+        return annotation
+    }
+}
