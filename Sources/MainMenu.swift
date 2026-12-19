@@ -20,6 +20,7 @@ enum MainMenu {
 
         _ = menu(L("PDF 标注"), [
             item(L("关于 PDF 标注"), #selector(NSApplication.orderFrontStandardAboutPanel(_:))), sep(),
+            item(L("设置…"), #selector(AppDelegate.showSettings(_:)), ","),
             item(L("打开备份文件夹"), #selector(AppDelegate.openBackups(_:))), sep(),
             item(L("隐藏 PDF 标注"), #selector(NSApplication.hide(_:)), "h"),
             item(L("隐藏其他"), #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
@@ -59,7 +60,10 @@ enum MainMenu {
             item(L("荧光笔工具"), #selector(ReaderController.useHighlighter(_:)), "2"),
             item(L("批注工具"), #selector(ReaderController.useNote(_:)), "3"),
             item(L("形状工具"), #selector(ReaderController.useInk(_:)), "4"), sep(),
-            item(L("删除所选标注"), #selector(ReaderController.deleteAnnotation(_:)), "\u{8}"),
+            item(L("删除所选标注"), #selector(ReaderController.deleteAnnotation(_:)), "\u{8}"), sep(),
+            item(L("识别本页文字（OCR）"), #selector(ReaderController.recognizePage(_:))),
+            item(L("识别全部页面文字（OCR）"), #selector(ReaderController.recognizeAll(_:))),
+            item(L("停止识别"), #selector(ReaderController.cancelRecognition(_:))),
         ])
 
         _ = menu(L("显示"), [
@@ -73,7 +77,9 @@ enum MainMenu {
             item(L("向左旋转"), #selector(ReaderController.rotateLeft(_:)), "l"),
             item(L("向右旋转"), #selector(ReaderController.rotateRight(_:)), "r"),
             item(L("所有页面向左旋转"), #selector(ReaderController.rotateAllLeft(_:)), "l", [.command, .option]),
-            item(L("所有页面向右旋转"), #selector(ReaderController.rotateAllRight(_:)), "r", [.command, .option]), sep(),
+            item(L("所有页面向右旋转"), #selector(ReaderController.rotateAllRight(_:)), "r", [.command, .option]),
+            item(L("校正本页歪斜"), #selector(ReaderController.straightenPage(_:))),
+            item(L("校正全部页面歪斜"), #selector(ReaderController.straightenAll(_:))), sep(),
             item(L("实际大小"), #selector(ReaderController.actualSize(_:)), "0"),
             item(L("放大"), #selector(ReaderController.zoomIn(_:)), "+"),
             item(L("缩小"), #selector(ReaderController.zoomOut(_:)), "-"),

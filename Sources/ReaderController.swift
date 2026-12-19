@@ -15,6 +15,9 @@ final class ReaderController: NSWindowController, NSToolbarDelegate, NSSearchFie
     private var matches: [TextSpan] = []
     private var match = 0
     private var editing: (old: PDFAnnotation?, page: PDFPage, topLeft: NSPoint, editor: NoteEditor)?
+    private var job: OCR.Job?
+    private var panel: ProgressPanel?
+    private var status: String?
     var selected: (PDFAnnotation, PDFPage)? {
         didSet { if let note = selected?.0, Note.isOurs(note) { showNoteSize(Note.size(of: note)) } }
     }
@@ -66,11 +69,108 @@ final class ReaderController: NSWindowController, NSToolbarDelegate, NSSearchFie
     required init?(coder: NSCoder) { fatalError() }
 
     @objc private func updateSubtitle() {
+        if let status { window?.subtitle = status; return }
         guard let page = pdfView.currentPage else { return }
         window?.subtitle = String(format: L("第 %ld 页，共 %ld 页"), file.pdf.index(for: page) + 1, file.pdf.pageCount)
     }
 
+    // MARK: - Text recognition
+
+    /// Shows `text` in place of the page number; nil brings the page number back.
+    private func show(status text: String?) {
+        status = text
+        updateSubtitle()
+    }
+
+    /// Called when a drag lands on a page without any text.
+    func suggestRecognition(page index: Int) {
+        guard job == nil, let page = file.geometry?.page(at: index), OCR.needsText(page) else { return }
+        show(status: L("这一页未识别文字：按字形选取；“标注 → 识别文字”可识别内容"))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+            if self?.job == nil { self?.show(status: nil) }
+        }
+    }
+
+    @objc func recognizePage(_ s: Any?) { recognize(targetPages) }
+    @objc func recognizeAll(_ s: Any?) { recognize(Array(0..<file.pdf.pageCount)) }
+    @objc func straightenPage(_ s: Any?) { straighten(targetPages) }
+    @objc func straightenAll(_ s: Any?) { straighten(Array(0..<file.pdf.pageCount)) }
+
+    private func straighten(_ indexes: [Int]) {
+        commitNote()
+        guard job == nil, file.pdf.allowsDocumentChanges, !file.pdf.isEncrypted else { return }
+        let back = pdfView.currentPage.map { file.pdf.index(for: $0) }
+        pdfView.spans = []
+        pdfView.found = []
+        matches = []
+        let angles = indexes.compactMap { file.straighten(page: $0) }
+        if let back, let page = file.pdf.page(at: back) { pdfView.go(to: page) }
+        let text: String
+        if angles.isEmpty { text = L("没有发现明显的歪斜") }
+        else if indexes.count == 1 { text = String(format: L("已校正 %.1f°（可撤销）"), Double(abs(angles[0]))) }
+        else { text = String(format: L("已校正 %ld 页（可撤销）"), angles.count) }
+        show(status: text)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            if self?.job == nil { self?.show(status: nil) }
+        }
+    }
+
+    @objc func cancelRecognition(_ s: Any?) {
+        job?.cancel()
+        job = nil
+        panel?.close()
+        panel = nil
+        show(status: nil)
+    }
+
+    private func recognize(_ indexes: [Int]) {
+        guard job == nil, let geometry = file.geometry else { return }
+        indexes.forEach { file.loadText(page: $0) }
+        let pages = indexes.filter { i in geometry.page(at: i).map(OCR.needsText) ?? false }
+        if pages.isEmpty { return tell(L("不需要识别"), L("这些页面已经可以选取文字。")) }
+        guard OCR.installed else {
+            return tell(L("没有安装 OCR 插件"), String(format: L("请把插件放到：%@"), OCR.plugin.deletingLastPathComponent().path))
+        }
+        panel = ProgressPanel(total: pages.count, over: window) { [weak self] in self?.cancelRecognition(nil) }
+        recognize(batches: pages[...], done: 0, empty: 0)
+    }
+
+    /// Ten pages per plugin run, so that rendering them never stalls the window.
+    private func recognize(batches rest: ArraySlice<Int>, done: Int, empty: Int) {
+        // Images come from the shown pages: a geometry page may hold only text.
+        let images = rest.prefix(10).compactMap { i in file.pdf.page(at: i).map { (index: i, page: $0) } }
+        var done = done, empty = empty
+        let job = OCR.Job()
+        self.job = job
+        job.start(images, found: { [weak self] index, lines in
+            guard let self, self.job === job, let page = self.file.pdf.page(at: index) else { return }
+            done += 1
+            if lines.isEmpty { empty += 1 } else {
+                OCR.store(lines, for: page)
+                self.file.setRecognized(lines, page: index)
+                self.sidebar.reload()
+            }
+            self.panel?.update(done)
+        }, done: { [weak self] failure in
+            guard let self, self.job === job else { return }
+            let left = rest.dropFirst(10)
+            if failure == nil && !left.isEmpty { return self.recognize(batches: left, done: done, empty: empty) }
+            self.cancelRecognition(nil)
+            if let failure { self.tell(L("文字识别失败"), failure) }
+            else if empty > 0 { self.tell(L("识别完成"), String(format: L("有 %ld 页没有识别到文字。"), empty)) }
+        })
+    }
+
+    private func tell(_ title: String, _ detail: String) {
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.beginSheetModal(for: window)
+    }
+
     func documentReloaded() {
+        cancelRecognition(nil)
         pdfView.document = file.pdf
         selected = nil
         pdfView.spans = []
@@ -99,8 +199,12 @@ final class ReaderController: NSWindowController, NSToolbarDelegate, NSSearchFie
         commitNote()
         file.rotate(pages, by: degrees)
     }
-    @objc func rotateLeft(_ s: Any?) { rotate([pdfView.currentPage].compactMap { $0 }, by: -90) }
-    @objc func rotateRight(_ s: Any?) { rotate([pdfView.currentPage].compactMap { $0 }, by: 90) }
+    /// The pages picked in the sidebar, else the one being read.
+    private var targetPages: [Int] {
+        sidebar.pickedPages ?? [pdfView.currentPage].compactMap { $0 }.map { file.pdf.index(for: $0) }
+    }
+    @objc func rotateLeft(_ s: Any?) { rotate(targetPages.compactMap { file.pdf.page(at: $0) }, by: -90) }
+    @objc func rotateRight(_ s: Any?) { rotate(targetPages.compactMap { file.pdf.page(at: $0) }, by: 90) }
     @objc func rotateAllLeft(_ s: Any?) { rotate(allPages, by: -90) }
     @objc func rotateAllRight(_ s: Any?) { rotate(allPages, by: 90) }
 
@@ -167,6 +271,16 @@ final class ReaderController: NSWindowController, NSToolbarDelegate, NSSearchFie
         beginNote(note, on: page, topLeft: Note.topLeft(of: note.bounds, rotation: page.rotation))
     }
 
+    /// Redraws a note with another fold state.
+    func setNote(_ note: PDFAnnotation, on page: PDFPage, expanded: Bool, pinned: Bool) {
+        let new = Note.annotation(Note.text(of: note), topLeft: Note.topLeft(of: note.bounds, rotation: page.rotation),
+                                  color: note.color, size: Note.size(of: note), rotation: page.rotation,
+                                  expanded: expanded, pinned: pinned)
+        new.userName = note.userName
+        file.replace(note, with: new, on: page)
+        selected = (new, page)
+    }
+
     private func beginNote(_ old: PDFAnnotation?, on page: PDFPage, topLeft: NSPoint) {
         commitNote()
         guard file.pdf.allowsCommenting, let host = pdfView.documentView else { return }
@@ -214,14 +328,16 @@ final class ReaderController: NSWindowController, NSToolbarDelegate, NSSearchFie
             if old.type != "FreeText" { return file.setText(text, of: old) }
             if text == Note.text(of: old) && e.editor.pointSize == Note.size(of: old) { return }
             if text.isEmpty { return file.remove([(old, e.page)], name: L("删除批注")) }
-            file.replace(old, with: Note.annotation(text, topLeft: e.topLeft, color: color, size: e.editor.pointSize, rotation: e.page.rotation), on: e.page)
+            file.replace(old, with: Note.annotation(text, topLeft: e.topLeft, color: color, size: e.editor.pointSize, rotation: e.page.rotation,
+                                                       expanded: Note.isExpanded(old), pinned: Note.isPinned(old)), on: e.page)
         } else if !text.isEmpty {
             file.add([(Note.annotation(text, topLeft: e.topLeft, color: color, size: e.editor.pointSize, rotation: e.page.rotation), e.page)], name: L("批注"))
         }
     }
 
     @objc func deleteAnnotation(_ sender: Any?) {
-        if let selected { file.remove([selected], name: L("删除标注")) }
+        if let picked = sidebar.focusedSelection { file.remove(picked, name: L("删除标注")) }
+        else if let selected { file.remove([selected], name: L("删除标注")) }
     }
 
     private static let groupTools: [Tool] = [.select, .note, .ink]
@@ -250,16 +366,11 @@ final class ReaderController: NSWindowController, NSToolbarDelegate, NSSearchFie
         if pdfView.tool == .note || pdfView.tool == .ink { styleHighlighter() } else { useHighlighter(nil) }
     }
 
-    /// A colored dot. Drawn, not a symbol, so menus cannot tint it monochrome.
+    /// A colored dot from the system symbol, kept in its own color in menus.
     private static func swatch(_ color: NSColor) -> NSImage {
-        let image = NSImage(size: NSSize(width: 14, height: 14), flipped: false) { rect in
-            let dot = NSBezierPath(ovalIn: rect.insetBy(dx: 1, dy: 1))
-            (color.usingColorSpace(.sRGB)?.blended(withFraction: 0.2, of: .white) ?? color).setFill()
-            dot.fill()
-            NSColor.black.withAlphaComponent(0.2).setStroke()
-            dot.stroke()
-            return true
-        }
+        let soft = color.usingColorSpace(.sRGB)?.blended(withFraction: 0.2, of: .white) ?? color
+        let image = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)!
+            .withSymbolConfiguration(.init(paletteColors: [soft]))!
         image.isTemplate = false
         return image
     }
@@ -294,13 +405,17 @@ final class ReaderController: NSWindowController, NSToolbarDelegate, NSSearchFie
             window?.makeFirstResponder(editor)
         } else if let (note, page) = selected, Note.isOurs(note) {
             file.replace(note, with: Note.annotation(Note.text(of: note), topLeft: Note.topLeft(of: note.bounds, rotation: page.rotation),
-                                                     color: note.color, size: size, rotation: page.rotation), on: page)
+                                                     color: note.color, size: size, rotation: page.rotation,
+                                                     expanded: Note.isExpanded(note), pinned: Note.isPinned(note)), on: page)
         }
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
-        case #selector(deleteAnnotation(_:)): return selected != nil
+        case #selector(deleteAnnotation(_:)): return selected != nil || sidebar.focusedSelection != nil
+        case #selector(recognizePage(_:)), #selector(recognizeAll(_:)): return job == nil
+        case #selector(straightenPage(_:)), #selector(straightenAll(_:)): return job == nil && !file.pdf.isEncrypted
+        case #selector(cancelRecognition(_:)): return job != nil
         case #selector(highlightSelection(_:)), #selector(underlineSelection(_:)), #selector(strikeSelection(_:)):
             return !pdfView.spans.isEmpty
         case #selector(pickColor(_:)):
@@ -327,6 +442,7 @@ final class ReaderController: NSWindowController, NSToolbarDelegate, NSSearchFie
 
     func controlTextDidChange(_ notification: Notification) {
         guard let field = notification.object as? NSSearchField, let geometry = file.geometry else { return }
+        if !field.stringValue.isEmpty { (0..<geometry.pageCount).forEach { file.loadText(page: $0) } }
         let found = field.stringValue.isEmpty ? [] : geometry.findString(field.stringValue, withOptions: .caseInsensitive)
         matches = found.compactMap { selection in
             selection.pages.first.flatMap { TextSpan(selection, on: $0, index: geometry.index(for: $0)) }

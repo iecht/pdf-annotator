@@ -2,15 +2,14 @@ import AppKit
 import PDFKit
 
 /// Thumbnails, table of contents, and the list of annotations.
-final class Sidebar: NSViewController, NSOutlineViewDataSource, NSOutlineViewDelegate,
-                     NSTableViewDataSource, NSTableViewDelegate {
+final class Sidebar: NSViewController, NSOutlineViewDataSource, NSOutlineViewDelegate {
     private let pdfView: ReaderView
     private let file: PDFFile
     enum Mode: Int { case thumbnails, contents, marks }
     var mode = Mode.thumbnails { didSet { showMode() } }
-    private let thumbnails = PDFThumbnailView()
+    private lazy var thumbnails = Thumbnails(file: file, pdfView: pdfView)
     private let outline = NSOutlineView()
-    private let table = NSTableView()
+    private let list = NSOutlineView()
     private var pages: [NSView] = []
     private var marks: [(PDFAnnotation, PDFPage)] = []
 
@@ -20,11 +19,17 @@ final class Sidebar: NSViewController, NSOutlineViewDataSource, NSOutlineViewDel
     }
     private var grouping = Grouping(rawValue: UserDefaults.standard.integer(forKey: "markGrouping")) ?? .none
     private var collapsed = Set<Int>()
-    private enum Row {
-        case group(key: Int, title: String, color: NSColor?, count: Int)
-        case mark(Int)
+    /// An entry of the list: a group title with its entries, or one annotation.
+    private final class Node {
+        let key: Int, title: String, color: NSColor?, mark: Int
+        var children: [Node] = []
+        init(mark: Int) { (key, title, color, self.mark) = (0, "", nil, mark) }
+        init(key: Int, title: String, color: NSColor?, children: [Node]) {
+            (self.key, self.title, self.color, mark) = (key, title, color, -1)
+            self.children = children
+        }
     }
-    private var rows: [Row] = []
+    private var rows: [Node] = []
     private let groupButton = NSPopUpButton(frame: .zero, pullsDown: true)
 
     private static let palette: [(String, NSColor)] = [
@@ -42,7 +47,7 @@ final class Sidebar: NSViewController, NSOutlineViewDataSource, NSOutlineViewDel
                                     "Text": L("批注"), "FreeText": L("批注")]
 
     private func buildRows() {
-        guard grouping != .none else { rows = marks.indices.map(Row.mark); return }
+        guard grouping != .none else { rows = marks.indices.map(Node.init(mark:)); return }
         var groups: [Int: (title: String, color: NSColor?, items: [Int])] = [:]
         for (i, (a, page)) in marks.enumerated() {
             let key: Int, title: String, color: NSColor?
@@ -60,11 +65,16 @@ final class Sidebar: NSViewController, NSOutlineViewDataSource, NSOutlineViewDel
             }
             groups[key, default: (title, color, [])].items.append(i)
         }
-        rows = groups.keys.sorted().flatMap { key -> [Row] in
+        rows = groups.keys.sorted().map { key in
             let g = groups[key]!
-            let head = Row.group(key: key, title: g.title, color: g.color, count: g.items.count)
-            return collapsed.contains(key) ? [head] : [head] + g.items.map(Row.mark)
+            return Node(key: key, title: g.title, color: g.color, children: g.items.map(Node.init(mark:)))
         }
+    }
+
+    private func showRows() {
+        buildRows()
+        list.reloadData()
+        rows.filter { !$0.children.isEmpty && !collapsed.contains($0.key) }.forEach { list.expandItem($0) }
     }
 
     private func fillGroupMenu() {
@@ -86,17 +96,8 @@ final class Sidebar: NSViewController, NSOutlineViewDataSource, NSOutlineViewDel
         UserDefaults.standard.set(grouping.rawValue, forKey: "markGrouping")
         collapsed = []
         fillGroupMenu()
-        buildRows()
-        table.reloadData()
+        showRows()
     }
-    /// Clicking a group title folds or unfolds it.
-    @objc private func clickRow() {
-        guard rows.indices.contains(table.clickedRow), case .group(let key, _, _, _) = rows[table.clickedRow] else { return }
-        if collapsed.remove(key) == nil { collapsed.insert(key) }
-        buildRows()
-        table.reloadData()
-    }
-
     init(file: PDFFile, pdfView: ReaderView) {
         self.file = file
         self.pdfView = pdfView
@@ -106,13 +107,10 @@ final class Sidebar: NSViewController, NSOutlineViewDataSource, NSOutlineViewDel
 
     override func loadView() {
         view = NSView()
-        thumbnails.pdfView = pdfView
-        thumbnails.thumbnailSize = NSSize(width: 110, height: 150)
-        thumbnails.backgroundColor = .clear
-
-        func scroll(_ list: NSTableView, rowHeight: CGFloat) -> NSScrollView {
+        func scroll(_ list: NSOutlineView, rowHeight: CGFloat) -> NSScrollView {
             let column = NSTableColumn(identifier: .init("c"))
             list.addTableColumn(column)
+            list.outlineTableColumn = column
             list.headerView = nil
             list.style = .sourceList
             list.backgroundColor = .clear
@@ -125,17 +123,18 @@ final class Sidebar: NSViewController, NSOutlineViewDataSource, NSOutlineViewDel
             return s
         }
         let outlineScroll = scroll(outline, rowHeight: 24)
-        outline.outlineTableColumn = outline.tableColumns[0]
         outline.dataSource = self
         outline.delegate = self
-        let markScroll = scroll(table, rowHeight: 53)
-        table.style = .plain
-        table.intercellSpacing = .zero
-        table.dataSource = self
-        table.delegate = self
-        table.floatsGroupRows = true
-        table.target = self
-        table.action = #selector(clickRow)
+        let markScroll = scroll(list, rowHeight: 53)
+        list.intercellSpacing = .zero
+        list.indentationPerLevel = 0
+        list.dataSource = self
+        list.delegate = self
+        list.floatsGroupRows = true
+        list.allowsMultipleSelection = true
+        let context = NSMenu()
+        context.addItem(withTitle: L("删除"), action: #selector(deleteFromMenu), keyEquivalent: "").target = self
+        list.menu = context
         groupButton.isBordered = false
         groupButton.toolTip = L("分组方式")
         fillGroupMenu()
@@ -196,11 +195,9 @@ final class Sidebar: NSViewController, NSOutlineViewDataSource, NSOutlineViewDel
                 .sorted { ($1.bounds.maxY, $0.bounds.minX) < ($0.bounds.maxY, $1.bounds.minX) }
                 .map { ($0, page) }
         }
-        buildRows()
-        table.reloadData()
+        showRows()
         outline.reloadData()
-        thumbnails.pdfView = nil
-        thumbnails.pdfView = pdfView
+        thumbnails.reload()
     }
 
     private func label(_ title: String, _ subtitle: String? = nil) -> NSView {
@@ -220,13 +217,12 @@ final class Sidebar: NSViewController, NSOutlineViewDataSource, NSOutlineViewDel
         return stack
     }
 
-    func numberOfRows(in tableView: NSTableView) -> Int { tableView === table ? rows.count : 0 }
-
     /// The words under a highlight, or the note's own text.
     private func body(_ annotation: PDFAnnotation, _ page: PDFPage) -> String {
         if annotation.type == "FreeText" { return Note.text(of: annotation) }
         if annotation.type == "Text" { return annotation.contents ?? "" }
         // Read from the undisplayed copy, line by line.
+        file.loadText(page: file.pdf.index(for: page))
         guard let copy = file.geometry?.page(at: file.pdf.index(for: page)) else { return "" }
         let points = (annotation.quadrilateralPoints ?? []).map(\.pointValue)
         var rects = stride(from: 0, to: points.count - 3, by: 4).map { i -> NSRect in
@@ -237,118 +233,137 @@ final class Sidebar: NSViewController, NSOutlineViewDataSource, NSOutlineViewDel
         }
         if rects.isEmpty { rects = [annotation.bounds] }
         let map = CharMap.of(copy)
-        return rects.map { map.text(in: $0, of: copy).trimmingCharacters(in: .whitespacesAndNewlines) }.joined()
+        let text = rects.map { ShapeText.readable(map.text(in: $0, of: copy)) }.joined()
+        return text.isEmpty ? L("未识别文字") : text
     }
 
-    func tableView(_ tableView: NSTableView, viewFor column: NSTableColumn?, row: Int) -> NSView? {
-        switch rows[row] {
-        case .group(let key, let title, let color, let count):
-            return GroupCell(title: title, color: color, count: count, folded: collapsed.contains(key))
-        case .mark(let i):
-            let (annotation, page) = marks[i]
-            // Under a page title the first line names the kind instead.
-            let first = grouping == .page ? Self.kindNames[annotation.type ?? ""] ?? ""
-                : String(format: L("第 %ld 页"), file.pdf.index(for: page) + 1)
-            return MarkCell(page: first, author: annotation.userName ?? "",
-                            color: annotation.color.withAlphaComponent(1), text: body(annotation, page))
+    private func cell(for node: Node) -> NSView {
+        if node.mark < 0 { return GroupCell(title: node.title, color: node.color, count: node.children.count) }
+        let (annotation, page) = marks[node.mark]
+        // Under a page title the first line names the kind instead.
+        let first = grouping == .page ? Self.kindNames[annotation.type ?? ""] ?? ""
+            : String(format: L("第 %ld 页"), file.pdf.index(for: page) + 1)
+        return MarkCell(page: first, author: annotation.userName ?? "",
+                        color: annotation.color.withAlphaComponent(1), text: body(annotation, page))
+    }
+
+    private func annotations(in indexes: IndexSet) -> [(PDFAnnotation, PDFPage)] {
+        indexes.compactMap { i in
+            guard let node = list.item(atRow: i) as? Node, node.mark >= 0 else { return nil }
+            return marks[node.mark]
         }
     }
-    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        guard case .mark(let i) = rows[row] else { return 28 }
-        return MarkCell.height(of: body(marks[i].0, marks[i].1), width: tableView.bounds.width)
+    var pickedPages: [Int]? { mode == .thumbnails ? thumbnails.pickedPages : nil }
+    /// The picked list entries, while the list has the keyboard.
+    var focusedSelection: [(PDFAnnotation, PDFPage)]? {
+        guard mode == .marks, view.window?.firstResponder === list else { return nil }
+        let picked = annotations(in: list.selectedRowIndexes)
+        return picked.isEmpty ? nil : picked
     }
-    func tableView(_ tableView: NSTableView, isGroupRow row: Int) -> Bool {
-        if case .group = rows[row] { return true }
-        return false
+    /// A right click acts on the whole selection if it lands inside it.
+    @objc private func deleteFromMenu() {
+        let row = list.clickedRow
+        let picked = annotations(in: list.selectedRowIndexes.contains(row) ? list.selectedRowIndexes : [row])
+        if !picked.isEmpty { file.remove(picked, name: L("删除标注")) }
     }
-    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
-        !self.tableView(tableView, isGroupRow: row)
+
+    // MARK: - Both outlines: table of contents and the annotation list
+
+    private func node(_ item: Any?) -> PDFOutline? { item as? PDFOutline ?? file.pdf.outlineRoot }
+    func outlineView(_ v: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
+        if v === list { return (item as? Node)?.children.count ?? rows.count }
+        return node(item)?.numberOfChildren ?? 0
     }
-    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { MarkRow() }
-    func tableViewColumnDidResize(_ notification: Notification) {
-        guard (notification.object as? NSTableView) === table else { return }
-        table.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<rows.count))
+    func outlineView(_ v: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
+        if v === list { return (item as? Node)?.children[index] ?? rows[index] }
+        return node(item)!.child(at: index)!
     }
-    func tableViewSelectionDidChange(_ notification: Notification) {
-        guard (notification.object as? NSTableView) === table, rows.indices.contains(table.selectedRow),
-              case .mark(let i) = rows[table.selectedRow] else { return }
-        let (annotation, page) = marks[i]
+    func outlineView(_ v: NSOutlineView, isItemExpandable item: Any) -> Bool {
+        if let entry = item as? Node { return !entry.children.isEmpty }
+        return (node(item)?.numberOfChildren ?? 0) > 0
+    }
+    func outlineView(_ v: NSOutlineView, viewFor column: NSTableColumn?, item: Any) -> NSView? {
+        if let entry = item as? Node { return cell(for: entry) }
+        return label(node(item)?.label ?? "")
+    }
+    func outlineView(_ v: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
+        guard let entry = item as? Node else { return 24 }
+        if entry.mark < 0 { return 28 }
+        let (annotation, page) = marks[entry.mark]
+        return MarkCell.height(of: body(annotation, page), width: v.bounds.width)
+    }
+    func outlineView(_ v: NSOutlineView, isGroupItem item: Any) -> Bool { ((item as? Node)?.mark ?? 0) < 0 }
+    func outlineView(_ v: NSOutlineView, shouldSelectItem item: Any) -> Bool { ((item as? Node)?.mark ?? 0) >= 0 }
+    func outlineViewItemDidCollapse(_ n: Notification) {
+        if let entry = n.userInfo?["NSObject"] as? Node { collapsed.insert(entry.key) }
+    }
+    func outlineViewItemDidExpand(_ n: Notification) {
+        if let entry = n.userInfo?["NSObject"] as? Node { collapsed.remove(entry.key) }
+    }
+    func outlineViewColumnDidResize(_ n: Notification) {
+        guard (n.object as? NSOutlineView) === list else { return }
+        list.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<list.numberOfRows))
+    }
+    func outlineViewSelectionDidChange(_ n: Notification) {
+        guard (n.object as? NSOutlineView) === list else {
+            if let d = (outline.item(atRow: outline.selectedRow) as? PDFOutline)?.destination { pdfView.go(to: d) }
+            return
+        }
+        // With several rows picked, stay where the reader is.
+        guard list.selectedRowIndexes.count == 1, let entry = list.item(atRow: list.selectedRow) as? Node, entry.mark >= 0 else { return }
+        let (annotation, page) = marks[entry.mark]
         pdfView.go(to: annotation.bounds.insetBy(dx: 0, dy: -80), on: page)
         pdfView.reader?.selected = (annotation, page)
     }
-
-    private func node(_ item: Any?) -> PDFOutline? { item as? PDFOutline ?? file.pdf.outlineRoot }
-    func outlineView(_ v: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int { node(item)?.numberOfChildren ?? 0 }
-    func outlineView(_ v: NSOutlineView, child index: Int, ofItem item: Any?) -> Any { node(item)!.child(at: index)! }
-    func outlineView(_ v: NSOutlineView, isItemExpandable item: Any) -> Bool { (node(item)?.numberOfChildren ?? 0) > 0 }
-    func outlineView(_ v: NSOutlineView, viewFor column: NSTableColumn?, item: Any) -> NSView? { label(node(item)?.label ?? "") }
-    func outlineViewSelectionDidChange(_ notification: Notification) {
-        if let d = (outline.item(atRow: outline.selectedRow) as? PDFOutline)?.destination { pdfView.go(to: d) }
-    }
 }
 
-/// Selection drawn as Preview draws it: a soft rounded rectangle.
-private final class MarkRow: NSTableRowView {
-    override var isEmphasized: Bool { get { false } set {} }
-    override func drawSelection(in dirtyRect: NSRect) {
-        NSColor.unemphasizedSelectedContentBackgroundColor.setFill()
-        NSBezierPath(roundedRect: bounds.insetBy(dx: 10, dy: 0.5), xRadius: 8, yRadius: 8).fill()
-    }
-}
-
-/// A foldable group title: chevron, optional color dot, name and count.
-private final class GroupCell: NSView {
-    init(title: String, color: NSColor?, count: Int, folded: Bool) {
+/// A group title: optional color dot, name and count.
+private final class GroupCell: NSTableCellView {
+    init(title: String, color: NSColor?, count: Int) {
         super.init(frame: .zero)
-        let chevron = NSImageView(image: NSImage(systemSymbolName: folded ? "chevron.right" : "chevron.down",
-                                                 accessibilityDescription: nil)!)
-        chevron.symbolConfiguration = .init(pointSize: 9, weight: .semibold)
-        chevron.contentTintColor = .tertiaryLabelColor
         let name = NSTextField(labelWithString: title)
         name.font = .systemFont(ofSize: 11, weight: .semibold)
         name.textColor = .secondaryLabelColor
         let number = NSTextField(labelWithString: "\(count)")
         number.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         number.textColor = .tertiaryLabelColor
-        var views: [NSView] = [chevron]
+        var views: [NSView] = []
         if let color {
-            let dot = NSBox()
-            dot.boxType = .custom
-            dot.borderWidth = 0
-            dot.cornerRadius = 4
-            dot.fillColor = color.blended(withFraction: 0.2, of: .white) ?? color
-            dot.widthAnchor.constraint(equalToConstant: 8).isActive = true
-            dot.heightAnchor.constraint(equalToConstant: 8).isActive = true
+            let dot = NSImageView(image: NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)!)
+            dot.symbolConfiguration = .init(pointSize: 8, weight: .regular)
+            dot.contentTintColor = color.blended(withFraction: 0.2, of: .white) ?? color
             views.append(dot)
         }
-        views.append(name)
+        views += [name, number]
         let stack = NSStackView(views: views)
         stack.spacing = 6
-        for v in [stack, number] {
-            v.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(v)
-        }
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
         NSLayoutConstraint.activate([
-            chevron.widthAnchor.constraint(equalToConstant: 10),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
             stack.centerYAnchor.constraint(equalTo: centerYAnchor),
-            number.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            number.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
     required init?(coder: NSCoder) { fatalError() }
 }
 
 /// Page and author on one line; below, a bar in the annotation's color and its text.
-private final class MarkCell: NSView {
+private final class MarkCell: NSTableCellView {
     private static let textFont = NSFont.systemFont(ofSize: 13)
     private static let lines = 3
 
     static func height(of text: String, width: CGFloat) -> CGFloat {
-        let box = (text as NSString).boundingRect(with: NSSize(width: max(40, width - 44), height: 1000),
+        let box = (text as NSString).boundingRect(with: NSSize(width: max(40, width - 48), height: 1000),
             options: [.usesLineFragmentOrigin], attributes: [.font: textFont])
         let line = ceil(textFont.ascender - textFont.descender + textFont.leading)
         return 36 + min(ceil(box.height), line * CGFloat(lines)).rounded(.up).clamped(atLeast: line)
+    }
+
+    private var bar: NSBox?
+    private var barColor = NSColor.clear
+    /// On the blue selection the text turns white by itself; the bar does not.
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { bar?.fillColor = backgroundStyle == .emphasized ? NSColor.white.withAlphaComponent(0.55) : barColor }
     }
 
     init(page: String, author: String, color: NSColor, text: String) {
@@ -372,6 +387,8 @@ private final class MarkCell: NSView {
         bar.borderWidth = 0
         bar.cornerRadius = 1
         bar.fillColor = color
+        self.bar = bar
+        barColor = color
 
         for v in [pageLabel, authorLabel, body, bar] {
             v.translatesAutoresizingMaskIntoConstraints = false
@@ -379,14 +396,14 @@ private final class MarkCell: NSView {
         }
         NSLayoutConstraint.activate([
             pageLabel.topAnchor.constraint(equalTo: topAnchor, constant: 8),
-            pageLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            pageLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
             authorLabel.firstBaselineAnchor.constraint(equalTo: pageLabel.firstBaselineAnchor),
-            authorLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            authorLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
             authorLabel.leadingAnchor.constraint(greaterThanOrEqualTo: pageLabel.trailingAnchor, constant: 8),
             body.topAnchor.constraint(equalTo: pageLabel.bottomAnchor, constant: 3),
-            body.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 22),
-            body.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            bar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            body.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            body.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            bar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
             bar.widthAnchor.constraint(equalToConstant: 2),
             bar.topAnchor.constraint(equalTo: body.topAnchor),
             bar.bottomAnchor.constraint(equalTo: body.bottomAnchor),

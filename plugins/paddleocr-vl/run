@@ -1,0 +1,11 @@
+#!/bin/zsh
+# OCR plugin for PDF Annotator, backed by a local PaddleOCR-VL install.
+# Contract: run <image>...   prints one JSON line per image on stdout:
+#   {"image": path, "lines": [{"text": "...", "quad": [[x,y],[x,y],[x,y],[x,y]]}]}
+# Quads are in image pixels: top left, top right, bottom right, bottom left.
+APP_DIR="${PADDLEOCR_VL_HOME:-$HOME/Library/Application Support/PaddleOCR-VL}"
+[[ -f "$APP_DIR/env.sh" ]] || { print -u2 "PaddleOCR-VL not found at $APP_DIR"; exit 1 }
+source "$APP_DIR/env.sh"
+curl -sf -m 3 http://127.0.0.1:8111/health >/dev/null || {
+  print -u2 "PaddleOCR-VL server is not running on 127.0.0.1:8111 (start it with: \"$APP_DIR/service.sh\" start)"; exit 1 }
+exec python "${0:A:h}/ocr.py" "$@"

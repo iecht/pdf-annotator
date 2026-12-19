@@ -11,6 +11,56 @@ final class PDFFile: NSDocument {
     /// text on a page that a PDFView is showing and selecting; the copy does not.
     private(set) lazy var geometry = PDFDocument(data: source)
 
+    /// Keeps the documents behind recognized pages alive.
+    private var textLayers: [PDFDocument] = []
+
+    /// Puts recognized text under page `index` of the geometry copy.
+    func setText(_ lines: [OCR.Line], page index: Int) {
+        guard let geometry, let old = geometry.page(at: index), let layer = OCR.textPage(lines, like: old),
+              let new = layer.page(at: 0) else { return }
+        textLayers.append(layer)
+        geometry.removePage(at: index)
+        geometry.insert(new, at: index)
+    }
+
+    /// Recognized lines per page, and the pages already given stand-in shapes.
+    private var recognized: [Int: [OCR.Line]] = [:]
+    private var shaped = Set<Int>()
+
+    func setRecognized(_ lines: [OCR.Line], page index: Int) {
+        recognized[index] = lines
+        shaped.remove(index)
+        setText(lines, page: index)
+    }
+
+    /// Before selecting on a scanned page: whatever has no recognized text gets
+    /// character shapes, so that it can still be highlighted.
+    func addShapes(page index: Int) {
+        loadText(page: index)
+        guard !shaped.contains(index), let page = pdf.page(at: index), let copy = geometry?.page(at: index) else { return }
+        let lines = recognized[index] ?? []
+        guard !lines.isEmpty || OCR.needsText(copy) else { return }
+        shaped.insert(index)
+        let taken = lines.map { line -> CGRect in
+            let xs = line.quad.map { $0[0] }, ys = line.quad.map { $0[1] }
+            return CGRect(x: xs.min()!, y: ys.min()!, width: xs.max()! - xs.min()!, height: ys.max()! - ys.min()!).insetBy(dx: -2, dy: -2)
+        }
+        let extra = ShapeText.glyphs(on: page).filter { g in
+            let middle = CGPoint(x: (g.quad[0][0] + g.quad[2][0]) / 2, y: (g.quad[0][1] + g.quad[2][1]) / 2)
+            return !taken.contains { $0.contains(middle) }
+        }
+        if !extra.isEmpty { setText(lines + extra, page: index) }
+    }
+
+    private var looked = Set<Int>()
+
+    /// A page recognized earlier gets its text back without running OCR again.
+    func loadText(page index: Int) {
+        guard OCR.hasCache, !looked.contains(index), let copy = geometry?.page(at: index) else { return }
+        looked.insert(index)
+        if OCR.needsText(copy), let page = pdf.page(at: index), let lines = OCR.cached(page) { setRecognized(lines, page: index) }
+    }
+
     override class var autosavesInPlace: Bool { false }
 
     static var backupDirectory: URL {
@@ -18,6 +68,11 @@ final class PDFFile: NSDocument {
             .appendingPathComponent("PDF Annotator/backups", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
+    }
+
+    override func close() {
+        windowControllers.forEach { ($0 as? ReaderController)?.cancelRecognition(nil) }
+        super.close()
     }
 
     override func makeWindowControllers() {
@@ -35,6 +90,11 @@ final class PDFFile: NSDocument {
         pdf = doc
         source = data
         geometry = PDFDocument(data: data)
+        textLayers = []
+        recognized = [:]
+        shaped = []
+        redrawn = [:]
+        looked = []
         backedUp = false
         windowControllers.forEach { ($0 as? ReaderController)?.documentReloaded() }
     }
@@ -94,7 +154,8 @@ final class PDFFile: NSDocument {
                 let new = Note.annotation(Note.text(of: old),
                                           topLeft: Note.topLeft(of: old.bounds, rotation: page.rotation),
                                           color: old.interiorColor ?? old.color, size: Note.size(of: old),
-                                          rotation: page.rotation)
+                                          rotation: page.rotation,
+                                          expanded: Note.isExpanded(old), pinned: Note.isPinned(old))
                 new.userName = old.userName
                 new.modificationDate = old.modificationDate
                 page.removeAnnotation(old)
@@ -106,7 +167,7 @@ final class PDFFile: NSDocument {
     override func save(to url: URL, ofType typeName: String, for operation: NSDocument.SaveOperationType,
                        completionHandler: @escaping (Error?) -> Void) {
         // Keep a copy of the untouched file before the first overwrite.
-        if operation == .saveOperation, !backedUp, FileManager.default.fileExists(atPath: url.path) {
+        if operation == .saveOperation, !backedUp, Preferences.backup, FileManager.default.fileExists(atPath: url.path) {
             let format = DateFormatter()
             format.dateFormat = "yyyyMMdd-HHmmss-SSS"
             let name = "\(url.deletingPathExtension().lastPathComponent)-\(format.string(from: Date())).pdf"
@@ -183,6 +244,76 @@ final class PDFFile: NSDocument {
         undoManager?.registerUndo(withTarget: self) { $0.rotate(pages, by: -degrees) }
         undoManager?.setActionName(L("旋转"))
         windowControllers.forEach { ($0 as? ReaderController)?.pagesRotated() }
+    }
+
+    // MARK: - Straightening scans
+
+    /// The content a straightened page was drawn from.
+    private var redrawn: [ObjectIdentifier: Data] = [:]
+
+    /// Returns the angle that was corrected, or nil if the page was left alone.
+    func straighten(page index: Int) -> CGFloat? {
+        guard let old = pdf.page(at: index), let angle = Deskew.angle(of: old) else { return nil }
+        let turn = Deskew.transform(undoing: angle, on: old)
+        // Redraw from a copy that was never on screen: macOS adds its own live
+        // text to a displayed scan, which would end up in the file.
+        let origin = redrawn[ObjectIdentifier(old)]
+        guard let original = PDFDocument(data: origin ?? source), let content = original.page(at: origin == nil ? index : 0),
+              let data = Deskew.redraw(content, with: turn),
+              let shown = PDFDocument(data: data), let hidden = PDFDocument(data: data),
+              let new = shown.page(at: 0), let copy = hidden.page(at: 0) else { return nil }
+        for page in [new, copy] {
+            page.setBounds(old.bounds(for: .cropBox), for: .cropBox)
+            page.rotation = old.rotation
+        }
+        // Annotations keep their size and move with the spot they were on.
+        let bounds = old.annotations.map { a -> NSRect in
+            let middle = CGPoint(x: a.bounds.midX, y: a.bounds.midY), moved = middle.applying(turn)
+            return a.bounds.offsetBy(dx: moved.x - middle.x, dy: moved.y - middle.y)
+        }
+        // Recognized text turns with the page, so it need not be read again.
+        let lines = OCR.needsText(copy) ? OCR.cached(old)?.map { line in
+            OCR.Line(text: line.text, quad: line.quad.map { q in
+                let p = CGPoint(x: q[0], y: q[1]).applying(turn)
+                return [p.x, p.y]
+            })
+        } : nil
+        textLayers += [shown, hidden]
+        redrawn[ObjectIdentifier(new)] = data
+        swapPage(index, with: new, geometry: copy, bounds: bounds)
+        if let lines {
+            OCR.store(lines, for: new)
+            setRecognized(lines, page: index)
+        }
+        return angle
+    }
+
+    private func swapPage(_ index: Int, with new: PDFPage, geometry newCopy: PDFPage, bounds: [NSRect]) {
+        guard let geometry, let old = pdf.page(at: index), let oldCopy = geometry.page(at: index) else { return }
+        let annotations = old.annotations, oldBounds = annotations.map(\.bounds)
+        for (a, r) in zip(annotations, bounds) {
+            old.removeAnnotation(a)
+            a.bounds = r
+            new.addAnnotation(a)
+        }
+        pdf.removePage(at: index)
+        pdf.insert(new, at: index)
+        recognized[index] = nil
+        shaped.remove(index)
+        looked.remove(index)
+        geometry.removePage(at: index)
+        geometry.insert(newCopy, at: index)
+        retarget(pdf.outlineRoot, from: old, to: new)
+        undoManager?.registerUndo(withTarget: self) { $0.swapPage(index, with: old, geometry: oldCopy, bounds: oldBounds) }
+        undoManager?.setActionName(L("校正歪斜"))
+        windowControllers.forEach { ($0 as? ReaderController)?.pagesRotated() }
+    }
+
+    /// Table of contents entries point at page objects, so move them along.
+    private func retarget(_ item: PDFOutline?, from old: PDFPage, to new: PDFPage) {
+        guard let item else { return }
+        if let d = item.destination, d.page === old { item.destination = PDFDestination(page: new, at: d.point) }
+        for i in 0..<item.numberOfChildren { retarget(item.child(at: i), from: old, to: new) }
     }
 
     // MARK: - Annotation changes (all undoable, which also marks the file edited)

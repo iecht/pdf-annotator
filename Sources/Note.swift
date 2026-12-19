@@ -27,13 +27,21 @@ enum Note {
     static func fit(_ text: String, _ size: CGFloat) -> NSSize {
         let box = (text as NSString).boundingRect(with: NSSize(width: maxWidth(size), height: 4000),
             options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font(size)])
-        return NSSize(width: ceil(box.width) + 10, height: ceil(box.height) + 4)
+        return NSSize(width: ceil(box.width) + 4, height: ceil(box.height) + 4)
     }
 
     /// The whole text of a collapsed note, kept in the annotation itself.
     private static let fullKey = PDFAnnotationKey(rawValue: "/FullContents")
     private static let more = "… ＋"
     private static let markKey = PDFAnnotationKey(rawValue: "/PDFAnnotatorNote")
+
+    /// A long note can be left open, and its state locked against double-clicks.
+    private static let expandedKey = PDFAnnotationKey(rawValue: "/NoteExpanded")
+    private static let pinnedKey = PDFAnnotationKey(rawValue: "/NotePinned")
+    static func isExpanded(_ a: PDFAnnotation) -> Bool { a.value(forAnnotationKey: expandedKey) != nil }
+    static func isPinned(_ a: PDFAnnotation) -> Bool { a.value(forAnnotationKey: pinnedKey) != nil }
+    /// Whether the note has anything to fold away.
+    static func canCollapse(_ a: PDFAnnotation) -> Bool { let t = text(of: a); return preview(t, size(of: a)) != t }
 
     static func isOurs(_ a: PDFAnnotation) -> Bool { a.type == "FreeText" && a.value(forAnnotationKey: markKey) != nil }
 
@@ -84,8 +92,9 @@ enum Note {
     }
 
     /// `topLeft` stays fixed while the box grows with its text.
-    static func annotation(_ text: String, topLeft: NSPoint, color: NSColor, size: CGFloat, rotation: Int) -> PDFAnnotation {
-        let shown = preview(text, size)
+    static func annotation(_ text: String, topLeft: NSPoint, color: NSColor, size: CGFloat, rotation: Int,
+                           expanded: Bool = false, pinned: Bool = false) -> PDFAnnotation {
+        let shown = expanded ? text : preview(text, size)
         let s = fit(shown, size)
         let a = PDFAnnotation(bounds: bounds(topLeft: topLeft, s, rotation: rotation),
                               forType: .freeText, withProperties: nil)
@@ -98,6 +107,8 @@ enum Note {
         a.contents = shown
         a.setValue("1", forAnnotationKey: markKey)
         a.setValue("\(Double(size))", forAnnotationKey: sizeKey)
+        if expanded { a.setValue("1", forAnnotationKey: expandedKey) }
+        if pinned { a.setValue("1", forAnnotationKey: pinnedKey) }
         if shown != text { a.setValue(text, forAnnotationKey: fullKey) }
         return a
     }

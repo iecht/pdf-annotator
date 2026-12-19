@@ -7,6 +7,7 @@ final class ReaderView: PDFView, PDFPageOverlayViewProvider {
     var tool = Tool.select
     var color = NSColor.systemYellow
     weak var reader: ReaderController?
+    private var pendingEdit: DispatchWorkItem?
     var spans: [TextSpan] = [] { didSet { redrawOverlays() } }
     var found: [TextSpan] = [] { didSet { redrawOverlays() } }
     private let overlays = NSHashTable<SpanOverlay>.weakObjects()
@@ -30,6 +31,7 @@ final class ReaderView: PDFView, PDFPageOverlayViewProvider {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
+        pendingEdit?.cancel()
         reader?.commitNote()
         guard let (page, point) = locate(event) else { spans = []; return }
         let hit = page.annotation(at: point)
@@ -37,6 +39,11 @@ final class ReaderView: PDFView, PDFPageOverlayViewProvider {
         reader?.selected = hit.map { ($0, page) }
         // Notes can be moved or edited with the selection and note tools.
         if let hit, tool == .select || tool == .note, hit.type == "FreeText" || hit.type == "Text" {
+            // Double-click folds or unfolds a long note.
+            if event.clickCount == 2, Note.isOurs(hit), Note.canCollapse(hit), !Note.isPinned(hit) {
+                reader?.setNote(hit, on: page, expanded: !Note.isExpanded(hit), pinned: false)
+                return
+            }
             return dragNote(hit, on: page, from: point)
         }
         switch tool {
@@ -51,6 +58,8 @@ final class ReaderView: PDFView, PDFPageOverlayViewProvider {
         spans = []
         guard let document, let geometry = reader?.file.geometry else { return }
         let first = document.index(for: page)
+        reader?.suggestRecognition(page: first)
+        reader?.file.addShapes(page: first)
         if down.clickCount > 1, let copy = geometry.page(at: first),
            let unit = down.clickCount == 2 ? copy.selectionForWord(at: start) : copy.selectionForLine(at: start) {
             spans = [TextSpan(unit, on: copy, index: first)].compactMap { $0 }
@@ -61,8 +70,10 @@ final class ReaderView: PDFView, PDFPageOverlayViewProvider {
             guard let (other, end) = locate(event, nearest: true) else { continue }
             let last = document.index(for: other)
             let top = min(first, last), bottom = max(first, last)
+            (top...bottom).forEach { reader?.file.addShapes(page: $0) }
             spans = (top...bottom).compactMap { i in
                 guard let copy = geometry.page(at: i) else { return nil }
+                copy.rotation = document.page(at: i)?.rotation ?? copy.rotation
                 let map = CharMap.of(copy)
                 // Carets of the two ends; pages in between are taken whole.
                 var carets: [Int] = []
@@ -93,10 +104,53 @@ final class ReaderView: PDFView, PDFPageOverlayViewProvider {
         if moved {
             swap(&bounds, &note.bounds) // restore, then apply as one undoable step
             reader?.file.move(note, on: page, to: bounds)
+        } else if Note.isOurs(note), Note.canCollapse(note), !Note.isPinned(note) {
+            // Wait to see whether a second click follows before editing.
+            let edit = DispatchWorkItem { [weak self] in self?.reader?.editNote(note, on: page) }
+            pendingEdit = edit
+            DispatchQueue.main.asyncAfter(deadline: .now() + NSEvent.doubleClickInterval, execute: edit)
         } else {
             reader?.editNote(note, on: page)
         }
     }
+
+    // MARK: - Context menu
+
+    private var clicked: (note: PDFAnnotation, page: PDFPage)?
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        pendingEdit?.cancel()
+        reader?.commitNote()
+        guard let (page, point) = locate(event), let note = page.annotation(at: point), Note.isOurs(note),
+              document?.allowsCommenting == true else { return super.menu(for: event) }
+        clicked = (note, page)
+        reader?.selected = (note, page)
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        func add(_ title: String, _ action: Selector, on: Bool = false, enabled: Bool = true) {
+            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.state = on ? .on : .off
+            item.isEnabled = enabled
+        }
+        let long = Note.canCollapse(note), pinned = Note.isPinned(note)
+        add(L("保持展开"), #selector(toggleExpanded(_:)), on: Note.isExpanded(note), enabled: long && !pinned)
+        add(L("固定当前状态"), #selector(togglePinned(_:)), on: pinned, enabled: long)
+        menu.addItem(.separator())
+        add(L("编辑批注"), #selector(editClicked(_:)))
+        add(L("删除批注"), #selector(deleteClicked(_:)))
+        return menu
+    }
+    @objc private func toggleExpanded(_ s: Any?) {
+        guard let c = clicked else { return }
+        reader?.setNote(c.note, on: c.page, expanded: !Note.isExpanded(c.note), pinned: Note.isPinned(c.note))
+    }
+    @objc private func togglePinned(_ s: Any?) {
+        guard let c = clicked else { return }
+        reader?.setNote(c.note, on: c.page, expanded: Note.isExpanded(c.note), pinned: !Note.isPinned(c.note))
+    }
+    @objc private func editClicked(_ s: Any?) { if let c = clicked { reader?.editNote(c.note, on: c.page) } }
+    @objc private func deleteClicked(_ s: Any?) { reader?.deleteAnnotation(s) }
 
     override func mouseDragged(with event: NSEvent) {
         guard tool == .ink, let page = stroke?.page else { return super.mouseDragged(with: event) }
@@ -113,7 +167,8 @@ final class ReaderView: PDFView, PDFPageOverlayViewProvider {
     override func copy(_ sender: Any?) {
         guard !spans.isEmpty, document?.allowsCopying == true else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(spans.map(\.string).joined(separator: "\n"), forType: .string)
+        let text = spans.map { ShapeText.readable($0.string) }.filter { !$0.isEmpty }.joined(separator: "\n")
+        NSPasteboard.general.setString(text, forType: .string)
     }
 
     override func selectAll(_ sender: Any?) {

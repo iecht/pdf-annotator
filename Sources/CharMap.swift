@@ -7,6 +7,7 @@ import PDFKit
 final class CharMap {
     private let boxes: [(index: Int, rect: NSRect)]
     let length: Int
+    private weak var page: PDFPage?
 
     private static let cache = NSMapTable<PDFPage, CharMap>.weakToStrongObjects()
     static func of(_ page: PDFPage) -> CharMap {
@@ -17,6 +18,7 @@ final class CharMap {
     }
 
     private init(_ page: PDFPage) {
+        self.page = page
         let text = (page.string ?? "") as NSString
         length = text.length
         boxes = (0..<text.length).compactMap { i in
@@ -31,11 +33,16 @@ final class CharMap {
     /// The caret position nearest to a point: characters on the pointed line
     /// come first, then the closest one sideways.
     func caret(at p: NSPoint) -> Int {
-        func distance(_ r: NSRect) -> (CGFloat, CGFloat) {
-            (max(0, r.minY - p.y, p.y - r.maxY), max(0, r.minX - p.x, p.x - r.maxX))
+        // Compared as shown on screen, so that lines are horizontal even on a
+        // turned page (sideways scans, for example).
+        let turn = page?.transform(for: .cropBox) ?? .identity
+        let p = p.applying(turn)
+        func distance(_ box: NSRect) -> (CGFloat, CGFloat) {
+            let r = box.applying(turn)
+            return (max(0, r.minY - p.y, p.y - r.maxY), max(0, r.minX - p.x, p.x - r.maxX))
         }
         guard let hit = boxes.min(by: { distance($0.rect) < distance($1.rect) }) else { return 0 }
-        return p.x < hit.rect.midX ? hit.index : hit.index + 1
+        return p.x < hit.rect.applying(turn).midX ? hit.index : hit.index + 1
     }
 
     /// The characters whose middle lies in a rectangle, in reading order.
