@@ -6,7 +6,7 @@ import PDFKit
 /// behind the current page.
 /// (PDFThumbnailView draws some turned pages upside down.)
 final class Thumbnails: NSScrollView, NSTableViewDataSource, NSTableViewDelegate {
-    static let side: CGFloat = 12, pad: CGFloat = 6, label: CGFloat = 20, gap: CGFloat = 4
+    static let pad: CGFloat = 6, label: CGFloat = 20, gap: CGFloat = 4
     private let pdfView: ReaderView
     private let file: PDFFile
     private let table = NSTableView()
@@ -20,6 +20,7 @@ final class Thumbnails: NSScrollView, NSTableViewDataSource, NSTableViewDelegate
         super.init(frame: .zero)
         images.countLimit = 80
         let column = NSTableColumn(identifier: .init("page"))
+        column.resizingMask = .autoresizingMask
         table.addTableColumn(column)
         table.headerView = nil
         table.style = .sourceList
@@ -31,6 +32,7 @@ final class Thumbnails: NSScrollView, NSTableViewDataSource, NSTableViewDelegate
         table.delegate = self
         documentView = table
         hasVerticalScroller = true
+        horizontalScrollElasticity = .none
         drawsBackground = false
         NotificationCenter.default.addObserver(self, selector: #selector(follow), name: .PDFViewPageChanged, object: pdfView)
     }
@@ -45,10 +47,11 @@ final class Thumbnails: NSScrollView, NSTableViewDataSource, NSTableViewDelegate
 
     override func layout() {
         super.layout()
-        let now = contentView.bounds.width
+        // The system sizes the column: its style adds margins of its own.
+        table.sizeLastColumnToFit()
+        let now = table.tableColumns[0].width
         guard abs(now - width) > 0.5 else { return }
         width = now
-        table.tableColumns[0].width = now
         reload()
     }
 
@@ -56,7 +59,7 @@ final class Thumbnails: NSScrollView, NSTableViewDataSource, NSTableViewDelegate
         guard let page = file.pdf.page(at: row) else { return NSSize(width: 10, height: 10) }
         var size = page.bounds(for: .cropBox).size
         if page.rotation % 180 != 0 { size = NSSize(width: size.height, height: size.width) }
-        let w = max(40, width - 2 * (Self.side + Self.pad))
+        let w = max(40, width - 2 * Self.pad)
         return NSSize(width: w, height: (w * size.height / max(1, size.width)).rounded())
     }
 

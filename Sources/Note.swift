@@ -35,11 +35,9 @@ enum Note {
     private static let more = "… ＋"
     private static let markKey = PDFAnnotationKey(rawValue: "/PDFAnnotatorNote")
 
-    /// A long note can be left open, and its state locked against double-clicks.
+    /// A long note can be left open.
     private static let expandedKey = PDFAnnotationKey(rawValue: "/NoteExpanded")
-    private static let pinnedKey = PDFAnnotationKey(rawValue: "/NotePinned")
     static func isExpanded(_ a: PDFAnnotation) -> Bool { a.value(forAnnotationKey: expandedKey) != nil }
-    static func isPinned(_ a: PDFAnnotation) -> Bool { a.value(forAnnotationKey: pinnedKey) != nil }
     /// Whether the note has anything to fold away.
     static func canCollapse(_ a: PDFAnnotation) -> Bool { let t = text(of: a); return preview(t, size(of: a)) != t }
 
@@ -93,7 +91,7 @@ enum Note {
 
     /// `topLeft` stays fixed while the box grows with its text.
     static func annotation(_ text: String, topLeft: NSPoint, color: NSColor, size: CGFloat, rotation: Int,
-                           expanded: Bool = false, pinned: Bool = false) -> PDFAnnotation {
+                           expanded: Bool = false) -> PDFAnnotation {
         let shown = expanded ? text : preview(text, size)
         let s = fit(shown, size)
         let a = PDFAnnotation(bounds: bounds(topLeft: topLeft, s, rotation: rotation),
@@ -108,7 +106,6 @@ enum Note {
         a.setValue("1", forAnnotationKey: markKey)
         a.setValue("\(Double(size))", forAnnotationKey: sizeKey)
         if expanded { a.setValue("1", forAnnotationKey: expandedKey) }
-        if pinned { a.setValue("1", forAnnotationKey: pinnedKey) }
         if shown != text { a.setValue(text, forAnnotationKey: fullKey) }
         return a
     }
@@ -134,23 +131,40 @@ final class NoteEditor: NSTextView {
         super.didChangeText()
         fitToText()
     }
+    // Text an input method is still composing does not count as a change yet.
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        fitToText()
+    }
 
     func restyle() {
         font = Note.font(pointSize * scale)
         // Offsets measured against PDFKit's drawing of the finished note, so the
         // text does not jump when editing starts or ends.
         textContainerInset = NSSize(width: 0, height: (2.6 + 0.072 * pointSize) * scale)
+        // Lines break at the finished note's width, whatever the box's size is.
         textContainer?.lineFragmentPadding = 2.33 * scale
+        textContainer?.widthTracksTextView = false
+        textContainer?.containerSize = NSSize(width: (Note.maxWidth(pointSize) + 2 * 2.33) * scale + 1,
+                                              height: .greatestFiniteMagnitude)
+        isHorizontallyResizable = false
         isVerticallyResizable = false
         fitToText()
     }
 
+    /// The box is as large as what the text system has laid out.
     private func fitToText() {
-        let s = Note.fit(string.isEmpty ? L("输入批注") : string, pointSize)
-        let height = s.height * scale
+        guard let layout = layoutManager, let container = textContainer else { return }
+        layout.ensureLayout(for: container)
+        // Includes the empty line after a final line break.
+        let used = layout.usedRect(for: container)
+        let least = string.isEmpty ? Note.fit(L("输入批注"), pointSize).width * scale : 60
+        let width = max(used.maxX + 2, least)
+        let height = used.height + max(4 * scale, textContainerInset.height + 1)
         // The top edge stays put (the parent view is not flipped).
         let top = superview?.isFlipped == true ? frame.minY : frame.maxY
         frame = NSRect(x: frame.minX, y: superview?.isFlipped == true ? top : top - height,
-                       width: max(s.width * scale, 60), height: height)
+                       width: width, height: height)
+        needsDisplay = true
     }
 }

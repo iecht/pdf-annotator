@@ -54,6 +54,15 @@ final class PDFFile: NSDocument {
 
     private var looked = Set<Int>()
 
+    /// The words of page `index`: recognized ones, else the PDF's own.
+    func pageText(_ index: Int) -> String? {
+        loadText(page: index)
+        if let lines = recognized[index] { return lines.map(\.text).joined(separator: "\n") }
+        guard let page = pdf.page(at: index) else { return nil }
+        if !OCR.needsText(page) { return page.string }
+        return OCR.hasCache ? OCR.cached(page)?.map(\.text).joined(separator: "\n") : nil
+    }
+
     /// A page recognized earlier gets its text back without running OCR again.
     func loadText(page index: Int) {
         guard OCR.hasCache, !looked.contains(index), let copy = geometry?.page(at: index) else { return }
@@ -155,7 +164,7 @@ final class PDFFile: NSDocument {
                                           topLeft: Note.topLeft(of: old.bounds, rotation: page.rotation),
                                           color: old.interiorColor ?? old.color, size: Note.size(of: old),
                                           rotation: page.rotation,
-                                          expanded: Note.isExpanded(old), pinned: Note.isPinned(old))
+                                          expanded: Note.isExpanded(old))
                 new.userName = old.userName
                 new.modificationDate = old.modificationDate
                 page.removeAnnotation(old)
@@ -299,6 +308,7 @@ final class PDFFile: NSDocument {
         pdf.removePage(at: index)
         pdf.insert(new, at: index)
         recognized[index] = nil
+        looked.remove(index)
         shaped.remove(index)
         looked.remove(index)
         geometry.removePage(at: index)

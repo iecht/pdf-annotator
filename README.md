@@ -9,8 +9,9 @@ It started because highlights drawn by the built-in Preview app came out wrong o
 - Character-level text selection, including inside table cells; highlight, underline, strikethrough
 - Notes typed directly on the page. Longer notes collapse to "… ＋" and open on click
 - Rough hand-drawn strokes snap to lines, rectangles, triangles, circles and ellipses
-- Long notes can stay expanded: double-click to fold or unfold, right-click to lock the state
+- Right-click a note to keep it expanded or change its color
 - Scanned pages: with the optional [PaddleOCR-VL plugin](plugins/paddleocr-vl), recognize text locally, then select, search and highlight it
+- Text recognition is a plugin: install, turn off or remove it in Settings → Plugins; view the words of the current page in a side panel, or export them all as Markdown
 - Page rotation, and automatic straightening of crooked scans
 - Where no text is recognized, highlight by glyph shape
 - Delete several highlights at once from the sidebar; settings for backups

@@ -5,7 +5,7 @@ final class ReaderController: NSWindowController, NSToolbarDelegate, NSSearchFie
                               NSMenuItemValidation {
     unowned let file: PDFFile
     let pdfView = ReaderView()
-    private let split = NSSplitViewController()
+    private let split = EasySplit()
     private let sidebar: Sidebar
     private var tools: NSToolbarItemGroup?
     private var highlighter: NSMenuToolbarItem?
@@ -16,6 +16,8 @@ final class ReaderController: NSWindowController, NSToolbarDelegate, NSSearchFie
     private var match = 0
     private var editing: (old: PDFAnnotation?, page: PDFPage, topLeft: NSPoint, editor: NoteEditor)?
     private var job: OCR.Job?
+    private let inspector = TextInspector()
+    private var textItem: NSSplitViewItem!
     private var panel: ProgressPanel?
     private var status: String?
     var selected: (PDFAnnotation, PDFPage)? {
@@ -50,10 +52,14 @@ final class ReaderController: NSWindowController, NSToolbarDelegate, NSSearchFie
         split.addSplitViewItem(side)
         sideItem = side
         split.addSplitViewItem(NSSplitViewItem(viewController: content))
+        textItem = NSSplitViewItem(inspectorWithViewController: inspector)
+        textItem.minimumThickness = 240
+        textItem.maximumThickness = 420
+        textItem.isCollapsed = true
+        split.addSplitViewItem(textItem)
         window.contentViewController = split
         window.setContentSize(NSSize(width: 1150, height: 860))
         window.minSize = NSSize(width: 760, height: 480)
-        window.center()
         window.tabbingMode = .preferred
 
         let toolbar = NSToolbar(identifier: "reader")
@@ -61,12 +67,57 @@ final class ReaderController: NSWindowController, NSToolbarDelegate, NSSearchFie
         toolbar.displayMode = .iconOnly
         window.toolbar = toolbar
         window.toolbarStyle = .unified
+        fitFirstPage()
+        window.center()
 
         NotificationCenter.default.addObserver(self, selector: #selector(updateSubtitle),
                                                name: .PDFViewPageChanged, object: pdfView)
+        NotificationCenter.default.addObserver(self, selector: #selector(showPageText),
+                                               name: .PDFViewPageChanged, object: pdfView)
+        NotificationCenter.default.addObserver(self, selector: #selector(showPageText), name: Plugin.changed, object: nil)
         updateSubtitle()
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    /// The zoom at which an inch of paper is an inch of screen, as Preview's
+    /// Actual Size has it.
+    private static func actualScale(on screen: NSScreen) -> CGFloat {
+        guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else { return 1 }
+        let inches = CGDisplayScreenSize(id).width / 25.4
+        return inches > 0 ? screen.frame.width / inches / 72 : 1
+    }
+
+    /// PDFView opens scrolled a little past the top, under the toolbar.
+    private func showTop(of page: PDFPage) {
+        guard let window, let document = pdfView.documentView else { return }
+        window.layoutIfNeeded()
+        let shown = pdfView.convert(page.bounds(for: .cropBox), from: page)
+        let free = pdfView.convert(window.contentLayoutRect, from: nil)
+        let off = shown.maxY - (free.maxY - pdfView.pageBreakMargins.top * pdfView.scaleFactor)
+        let move = document.convert(NSPoint(x: 0, y: off), from: pdfView).y - document.convert(.zero, from: pdfView).y
+        var origin = document.visibleRect.origin
+        origin.y += move
+        document.scroll(origin)
+    }
+
+    /// Opens just large enough for the whole first page at actual size, or at
+    /// the largest size at which it fits on the screen.
+    private func fitFirstPage() {
+        guard let window, let page = file.pdf.page(at: 0), let screen = window.screen ?? .main else { return }
+        var size = page.bounds(for: .cropBox).size
+        if page.rotation % 180 != 0 { size = NSSize(width: size.height, height: size.width) }
+        window.layoutIfNeeded()
+        let around = pdfView.pageBreakMargins
+        let bar = window.frame.height - window.contentLayoutRect.height
+        let side = sideItem.isCollapsed ? 0 : sidebar.view.frame.width + 1
+        let tall = size.height + around.top + around.bottom
+        let wide = size.width + around.left + around.right
+        let actual = Self.actualScale(on: screen)
+        let scale = min(actual, (screen.visibleFrame.height - bar) / tall, (screen.visibleFrame.width - side) / wide)
+        window.setContentSize(NSSize(width: max(window.minSize.width, (side + wide * scale).rounded(.up)),
+                                     height: max(window.minSize.height, (bar + tall * scale).rounded(.up))))
+        DispatchQueue.main.async { [weak self] in self?.showTop(of: page) }
+    }
 
     @objc private func updateSubtitle() {
         if let status { window?.subtitle = status; return }
@@ -75,6 +126,56 @@ final class ReaderController: NSWindowController, NSToolbarDelegate, NSSearchFie
     }
 
     // MARK: - Text recognition
+
+    @objc private func showPageText() {
+        guard !textItem.isCollapsed, let page = pdfView.currentPage else { return }
+        let index = file.pdf.index(for: page)
+        inspector.show(page: index, text: file.pageText(index))
+    }
+
+    @objc func togglePageText(_ s: Any?) {
+        guard let window else { return }
+        let opening = textItem.isCollapsed
+        let pageWidth = pdfView.frame.width
+        textItem.isCollapsed.toggle()
+        window.layoutIfNeeded()
+        // Widen or narrow the window so that the page keeps its size, as far
+        // as the screen allows.
+        var frame = window.frame
+        if opening {
+            frame.size.width += max(0, pageWidth - pdfView.frame.width)
+        } else {
+            frame.size.width -= max(0, pdfView.frame.width - pageWidth)
+        }
+        if let room = window.screen?.visibleFrame {
+            frame.size.width = min(frame.width, room.width)
+            frame.origin.x = max(room.minX, min(frame.minX, room.maxX - frame.width))
+        }
+        window.setFrame(frame, display: true)
+        showPageText()
+    }
+
+    /// Every page that has words, one section per page.
+    func markdown() -> String? {
+        let pages = (0..<file.pdf.pageCount).compactMap { i -> String? in
+            guard let text = file.pageText(i), !text.isEmpty else { return nil }
+            // Two trailing spaces keep the line breaks.
+            return "## " + String(format: L("第 %ld 页"), i + 1) + "\n\n" + text.replacingOccurrences(of: "\n", with: "  \n")
+        }
+        return pages.isEmpty ? nil : "# \(file.displayName ?? "PDF")\n\n" + pages.joined(separator: "\n\n") + "\n"
+    }
+
+    @objc func exportText(_ s: Any?) {
+        guard let window else { return }
+        guard let text = markdown() else { return tell(L("没有可导出的文字"), L("请先识别文字。")) }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = ((file.displayName ?? "PDF") as NSString).deletingPathExtension + ".md"
+        panel.beginSheetModal(for: window) { answer in
+            guard answer == .OK, let url = panel.url else { return }
+            do { try text.write(to: url, atomically: true, encoding: .utf8) }
+            catch { NSAlert(error: error).beginSheetModal(for: window) }
+        }
+    }
 
     /// Shows `text` in place of the page number; nil brings the page number back.
     private func show(status text: String?) {
@@ -85,7 +186,7 @@ final class ReaderController: NSWindowController, NSToolbarDelegate, NSSearchFie
     /// Called when a drag lands on a page without any text.
     func suggestRecognition(page index: Int) {
         guard job == nil, let page = file.geometry?.page(at: index), OCR.needsText(page) else { return }
-        show(status: L("这一页未识别文字：按字形选取；“标注 → 识别文字”可识别内容"))
+        show(status: L("这一页未识别文字：按字形选取；“插件 → 文字识别”可识别内容"))
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
             if self?.job == nil { self?.show(status: nil) }
         }
@@ -128,9 +229,7 @@ final class ReaderController: NSWindowController, NSToolbarDelegate, NSSearchFie
         indexes.forEach { file.loadText(page: $0) }
         let pages = indexes.filter { i in geometry.page(at: i).map(OCR.needsText) ?? false }
         if pages.isEmpty { return tell(L("不需要识别"), L("这些页面已经可以选取文字。")) }
-        guard OCR.installed else {
-            return tell(L("没有安装 OCR 插件"), String(format: L("请把插件放到：%@"), OCR.plugin.deletingLastPathComponent().path))
-        }
+        guard Plugin.active else { return SettingsWindow.shared.show(plugins: true) }
         panel = ProgressPanel(total: pages.count, over: window) { [weak self] in self?.cancelRecognition(nil) }
         recognize(batches: pages[...], done: 0, empty: 0)
     }
@@ -149,6 +248,7 @@ final class ReaderController: NSWindowController, NSToolbarDelegate, NSSearchFie
                 OCR.store(lines, for: page)
                 self.file.setRecognized(lines, page: index)
                 self.sidebar.reload()
+                self.showPageText()
             }
             self.panel?.update(done)
         }, done: { [weak self] failure in
@@ -271,14 +371,34 @@ final class ReaderController: NSWindowController, NSToolbarDelegate, NSSearchFie
         beginNote(note, on: page, topLeft: Note.topLeft(of: note.bounds, rotation: page.rotation))
     }
 
-    /// Redraws a note with another fold state.
-    func setNote(_ note: PDFAnnotation, on page: PDFPage, expanded: Bool, pinned: Bool) {
+    /// Redraws a note with another fold state or color.
+    func setNote(_ note: PDFAnnotation, on page: PDFPage, expanded: Bool, color: NSColor? = nil) {
         let new = Note.annotation(Note.text(of: note), topLeft: Note.topLeft(of: note.bounds, rotation: page.rotation),
-                                  color: note.color, size: Note.size(of: note), rotation: page.rotation,
-                                  expanded: expanded, pinned: pinned)
+                                  color: color ?? note.color, size: Note.size(of: note), rotation: page.rotation,
+                                  expanded: expanded)
         new.userName = note.userName
         file.replace(note, with: new, on: page)
         selected = (new, page)
+    }
+
+    /// The color submenu of a note; each entry carries the tint to apply.
+    func noteColorItem(for note: PDFAnnotation, target: AnyObject, action: Selector) -> NSMenuItem {
+        func rgb(_ c: NSColor) -> [Int] {
+            let s = c.usingColorSpace(.sRGB) ?? c
+            return [s.redComponent, s.greenComponent, s.blueComponent].map { Int(($0 * 50).rounded()) }
+        }
+        let item = NSMenuItem(title: L("颜色"), action: nil, keyEquivalent: "")
+        let menu = NSMenu()
+        for (name, color) in Self.colors {
+            let entry = menu.addItem(withTitle: name, action: action, keyEquivalent: "")
+            entry.target = target
+            entry.representedObject = Note.tint(color)
+            entry.state = rgb(Note.tint(color)) == rgb(note.color) ? .on : .off
+            entry.image = Self.swatch(color)
+            Self.showImage(entry)
+        }
+        item.submenu = menu
+        return item
     }
 
     private func beginNote(_ old: PDFAnnotation?, on page: PDFPage, topLeft: NSPoint) {
@@ -329,7 +449,7 @@ final class ReaderController: NSWindowController, NSToolbarDelegate, NSSearchFie
             if text == Note.text(of: old) && e.editor.pointSize == Note.size(of: old) { return }
             if text.isEmpty { return file.remove([(old, e.page)], name: L("删除批注")) }
             file.replace(old, with: Note.annotation(text, topLeft: e.topLeft, color: color, size: e.editor.pointSize, rotation: e.page.rotation,
-                                                       expanded: Note.isExpanded(old), pinned: Note.isPinned(old)), on: e.page)
+                                                       expanded: Note.isExpanded(old)), on: e.page)
         } else if !text.isEmpty {
             file.add([(Note.annotation(text, topLeft: e.topLeft, color: color, size: e.editor.pointSize, rotation: e.page.rotation), e.page)], name: L("批注"))
         }
@@ -406,14 +526,15 @@ final class ReaderController: NSWindowController, NSToolbarDelegate, NSSearchFie
         } else if let (note, page) = selected, Note.isOurs(note) {
             file.replace(note, with: Note.annotation(Note.text(of: note), topLeft: Note.topLeft(of: note.bounds, rotation: page.rotation),
                                                      color: note.color, size: size, rotation: page.rotation,
-                                                     expanded: Note.isExpanded(note), pinned: Note.isPinned(note)), on: page)
+                                                     expanded: Note.isExpanded(note)), on: page)
         }
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         case #selector(deleteAnnotation(_:)): return selected != nil || sidebar.focusedSelection != nil
-        case #selector(recognizePage(_:)), #selector(recognizeAll(_:)): return job == nil
+        case #selector(recognizePage(_:)), #selector(recognizeAll(_:)): return job == nil && Plugin.active
+        case #selector(togglePageText(_:)): item.title = textItem.isCollapsed ? L("显示本页文字") : L("隐藏本页文字")
         case #selector(straightenPage(_:)), #selector(straightenAll(_:)): return job == nil && !file.pdf.isEncrypted
         case #selector(cancelRecognition(_:)): return job != nil
         case #selector(highlightSelection(_:)), #selector(underlineSelection(_:)), #selector(strikeSelection(_:)):
@@ -436,7 +557,10 @@ final class ReaderController: NSWindowController, NSToolbarDelegate, NSSearchFie
 
     @objc func zoomIn(_ s: Any?) { pdfView.zoomIn(s) }
     @objc func zoomOut(_ s: Any?) { pdfView.zoomOut(s) }
-    @objc func actualSize(_ s: Any?) { pdfView.scaleFactor = 1 }
+    @objc func actualSize(_ s: Any?) {
+        guard let screen = window?.screen ?? .main else { return }
+        pdfView.scaleFactor = Self.actualScale(on: screen)
+    }
     @objc func zoomToFit(_ s: Any?) { pdfView.autoScales = true }
     @objc func focusSearch(_ s: Any?) { search?.beginSearchInteraction() }
 
@@ -581,5 +705,14 @@ final class ReaderController: NSWindowController, NSToolbarDelegate, NSSearchFie
     }
     @objc private func zoomGroup(_ group: NSToolbarItemGroup) {
         group.selectedIndex == 0 ? pdfView.zoomOut(nil) : pdfView.zoomIn(nil)
+    }
+}
+
+/// The sidebar's edge, easier to catch than the system's few points.
+private final class EasySplit: NSSplitViewController {
+    override func splitView(_ splitView: NSSplitView, effectiveRect proposed: NSRect, forDrawnRect drawn: NSRect,
+                            ofDividerAt index: Int) -> NSRect {
+        super.splitView(splitView, effectiveRect: proposed, forDrawnRect: drawn, ofDividerAt: index)
+            .union(drawn.insetBy(dx: -7, dy: 0))
     }
 }

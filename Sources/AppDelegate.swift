@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if NSDocumentController.shared.documents.isEmpty { NSDocumentController.shared.openDocument(nil) }
         }
     }
-    @objc func showSettings(_ sender: Any?) { SettingsWindow.shared.showWindow(sender) }
+    @objc func showSettings(_ sender: Any?) { SettingsWindow.shared.show(plugins: false) }
+    @objc func showPlugins(_ sender: Any?) { SettingsWindow.shared.show(plugins: true) }
     @objc func openBackups(_ sender: Any?) { NSWorkspace.shared.open(PDFFile.backupDirectory) }
 }

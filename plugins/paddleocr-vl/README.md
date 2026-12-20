@@ -8,14 +8,8 @@ with its MLX-VLM server on `127.0.0.1:8111`. The plugin expects a folder contain
 `env.sh` that activates the Python environment, by default
 `~/Library/Application Support/PaddleOCR-VL` (override with `PADDLEOCR_VL_HOME`).
 
-Install:
-
-```sh
-mkdir -p "$HOME/Library/Application Support/PDF Annotator/Plugins"
-cp -R plugins/paddleocr-vl "$HOME/Library/Application Support/PDF Annotator/Plugins/OCR"
-```
-
-Then use **Annotate → Recognize Text** in the app.
+Install it from **Settings → Plugins** in the app (it ships inside the app bundle),
+then use **Plugins → Text Recognition**.
 
 Any other engine can be swapped in: provide an executable `Plugins/OCR/run` that
 follows the contract described at the top of [`run`](run).

@@ -7,7 +7,6 @@ final class ReaderView: PDFView, PDFPageOverlayViewProvider {
     var tool = Tool.select
     var color = NSColor.systemYellow
     weak var reader: ReaderController?
-    private var pendingEdit: DispatchWorkItem?
     var spans: [TextSpan] = [] { didSet { redrawOverlays() } }
     var found: [TextSpan] = [] { didSet { redrawOverlays() } }
     private let overlays = NSHashTable<SpanOverlay>.weakObjects()
@@ -31,7 +30,6 @@ final class ReaderView: PDFView, PDFPageOverlayViewProvider {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        pendingEdit?.cancel()
         reader?.commitNote()
         guard let (page, point) = locate(event) else { spans = []; return }
         let hit = page.annotation(at: point)
@@ -39,11 +37,6 @@ final class ReaderView: PDFView, PDFPageOverlayViewProvider {
         reader?.selected = hit.map { ($0, page) }
         // Notes can be moved or edited with the selection and note tools.
         if let hit, tool == .select || tool == .note, hit.type == "FreeText" || hit.type == "Text" {
-            // Double-click folds or unfolds a long note.
-            if event.clickCount == 2, Note.isOurs(hit), Note.canCollapse(hit), !Note.isPinned(hit) {
-                reader?.setNote(hit, on: page, expanded: !Note.isExpanded(hit), pinned: false)
-                return
-            }
             return dragNote(hit, on: page, from: point)
         }
         switch tool {
@@ -104,11 +97,6 @@ final class ReaderView: PDFView, PDFPageOverlayViewProvider {
         if moved {
             swap(&bounds, &note.bounds) // restore, then apply as one undoable step
             reader?.file.move(note, on: page, to: bounds)
-        } else if Note.isOurs(note), Note.canCollapse(note), !Note.isPinned(note) {
-            // Wait to see whether a second click follows before editing.
-            let edit = DispatchWorkItem { [weak self] in self?.reader?.editNote(note, on: page) }
-            pendingEdit = edit
-            DispatchQueue.main.asyncAfter(deadline: .now() + NSEvent.doubleClickInterval, execute: edit)
         } else {
             reader?.editNote(note, on: page)
         }
@@ -119,7 +107,6 @@ final class ReaderView: PDFView, PDFPageOverlayViewProvider {
     private var clicked: (note: PDFAnnotation, page: PDFPage)?
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        pendingEdit?.cancel()
         reader?.commitNote()
         guard let (page, point) = locate(event), let note = page.annotation(at: point), Note.isOurs(note),
               document?.allowsCommenting == true else { return super.menu(for: event) }
@@ -133,9 +120,8 @@ final class ReaderView: PDFView, PDFPageOverlayViewProvider {
             item.state = on ? .on : .off
             item.isEnabled = enabled
         }
-        let long = Note.canCollapse(note), pinned = Note.isPinned(note)
-        add(L("保持展开"), #selector(toggleExpanded(_:)), on: Note.isExpanded(note), enabled: long && !pinned)
-        add(L("固定当前状态"), #selector(togglePinned(_:)), on: pinned, enabled: long)
+        add(L("保持展开"), #selector(toggleExpanded(_:)), on: Note.isExpanded(note), enabled: Note.canCollapse(note))
+        if let colors = reader?.noteColorItem(for: note, target: self, action: #selector(recolor(_:))) { menu.addItem(colors) }
         menu.addItem(.separator())
         add(L("编辑批注"), #selector(editClicked(_:)))
         add(L("删除批注"), #selector(deleteClicked(_:)))
@@ -143,11 +129,11 @@ final class ReaderView: PDFView, PDFPageOverlayViewProvider {
     }
     @objc private func toggleExpanded(_ s: Any?) {
         guard let c = clicked else { return }
-        reader?.setNote(c.note, on: c.page, expanded: !Note.isExpanded(c.note), pinned: Note.isPinned(c.note))
+        reader?.setNote(c.note, on: c.page, expanded: !Note.isExpanded(c.note))
     }
-    @objc private func togglePinned(_ s: Any?) {
+    @objc private func recolor(_ item: NSMenuItem) {
         guard let c = clicked else { return }
-        reader?.setNote(c.note, on: c.page, expanded: Note.isExpanded(c.note), pinned: !Note.isPinned(c.note))
+        reader?.setNote(c.note, on: c.page, expanded: Note.isExpanded(c.note), color: item.representedObject as? NSColor)
     }
     @objc private func editClicked(_ s: Any?) { if let c = clicked { reader?.editNote(c.note, on: c.page) } }
     @objc private func deleteClicked(_ s: Any?) { reader?.deleteAnnotation(s) }

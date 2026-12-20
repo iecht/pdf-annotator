@@ -60,10 +60,21 @@ enum MainMenu {
             item(L("荧光笔工具"), #selector(ReaderController.useHighlighter(_:)), "2"),
             item(L("批注工具"), #selector(ReaderController.useNote(_:)), "3"),
             item(L("形状工具"), #selector(ReaderController.useInk(_:)), "4"), sep(),
-            item(L("删除所选标注"), #selector(ReaderController.deleteAnnotation(_:)), "\u{8}"), sep(),
-            item(L("识别本页文字（OCR）"), #selector(ReaderController.recognizePage(_:))),
-            item(L("识别全部页面文字（OCR）"), #selector(ReaderController.recognizeAll(_:))),
-            item(L("停止识别"), #selector(ReaderController.cancelRecognition(_:))),
+            item(L("删除所选标注"), #selector(ReaderController.deleteAnnotation(_:)), "\u{8}"),
+        ])
+
+        let recognition = NSMenuItem(title: L("文字识别"), action: nil, keyEquivalent: "")
+        recognition.submenu = NSMenu(title: L("文字识别"))
+        [
+            item(L("识别本页文字"), #selector(ReaderController.recognizePage(_:))),
+            item(L("识别全部页面文字"), #selector(ReaderController.recognizeAll(_:))),
+            item(L("停止识别"), #selector(ReaderController.cancelRecognition(_:))), sep(),
+            item(L("显示本页文字"), #selector(ReaderController.togglePageText(_:)), "t", [.command, .option]),
+            item(L("导出全部文字为 Markdown…"), #selector(ReaderController.exportText(_:))),
+        ].forEach(recognition.submenu!.addItem)
+        _ = menu(L("插件"), [
+            recognition, sep(),
+            item(L("管理插件…"), #selector(AppDelegate.showPlugins(_:))),
         ])
 
         _ = menu(L("显示"), [
